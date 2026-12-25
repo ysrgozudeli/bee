@@ -89,9 +89,12 @@ Two classifiers are available (`routing.classifier`):
 ## Token & cost control
 
 - Routing itself costs no tokens with the heuristic classifier.
-- Tool output is capped (`agent.toolOutputMaxChars`, keeping the start and end). As the context fills
-  (`agent.compactAt`), old tool output is cleared and older turns are summarised by the model, keeping
-  recent messages verbatim; `/compact [focus]` does it on demand. The saved transcript keeps everything.
+- Tool output is capped per model (`agent.toolOutputMaxChars`, at most ~15% of the window). Longer output
+  keeps its start and end, and the full output is saved under `~/.bee/projects/<folder>/tool-output/`
+  for the model to read or grep. `read_file` stops at a line boundary and says where to continue.
+- As the context fills (`agent.compactAt`), old tool output and the big inputs of old write, edit and
+  command calls are cleared, and older turns are summarised by the model, keeping recent messages
+  verbatim; `/compact [focus]` does it on demand. The saved transcript keeps everything.
 - The system prompt and tool list stay identical across turns, so provider prompt caches keep working.
   Claude calls use automatic prompt caching.
 - A loop guard stops models that keep repeating the same tool call.

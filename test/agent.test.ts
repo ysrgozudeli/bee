@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { Agent, type AgentSettings } from "../src/agent/agent.js";
 import { DefaultCompaction, type CompactionStrategy } from "../src/agent/context.js";
 import type { AgentEvent } from "../src/agent/events.js";
+import type { SaveToolOutput } from "../src/agent/tool-results.js";
 import { LlmError } from "../src/llm/errors.js";
 import type { LlmProvider } from "../src/llm/types.js";
 import { PermissionPolicy, type PermissionMode, type Prompter } from "../src/permissions/policy.js";
@@ -24,6 +25,7 @@ function setup(opts: {
   routing?: RoutingDefaults;
   prompter?: Prompter;
   compaction?: CompactionStrategy;
+  saveToolOutput?: SaveToolOutput;
 }) {
   const dir = tempDir();
   writeFileSync(path.join(dir, "hello.txt"), "hello world\n");
@@ -55,6 +57,7 @@ function setup(opts: {
       opts.prompter,
     ),
     ...(opts.compaction ? { compaction: opts.compaction } : {}),
+    ...(opts.saveToolOutput ? { saveToolOutput: opts.saveToolOutput } : {}),
   });
   agent.on((e) => events.push(e));
   return { agent, dir, events };
@@ -148,6 +151,35 @@ describe("Agent loop", () => {
     expect(r.costUsd).toBeCloseTo(5);
   });
 
+  it("saves output too long for the model and gives it the file; read_file stays within the limit", async () => {
+    const lines = Array.from({ length: 600 }, (_, i) => `row ${i} ${"q".repeat(20)}`).join("\n");
+    const p = new FakeProvider("fake", [
+      callTool("run_command", { command: "node -e \"console.log('v'.repeat(30000))\"" }, "c"),
+      callTool("write_file", { path: "rows.txt", content: lines }, "w"),
+      callTool("read_file", { path: "rows.txt" }, "r"),
+      say("done"),
+    ]);
+    const saved: { name: string; length: number }[] = [];
+    const { agent } = setup({
+      providers: [p],
+      // usable window 19,500 tokens → a tool result may take ~10,200 chars
+      models: [model("small", { provider: "fake", contextWindow: 20_000, maxOutputTokens: 500 })],
+      saveToolOutput: (output, call) => {
+        saved.push({ name: call.name, length: output.length });
+        return "/saved/out.txt";
+      },
+    });
+    await agent.run("go");
+    const results = p.requests.at(-1)!.messages.filter((m) => m.role === "tool");
+    expect(saved).toEqual([{ name: "run_command", length: expect.any(Number) }]);
+    expect(saved[0]!.length).toBeGreaterThan(30_000);
+    expect(results[0]!.content).toContain("Full output saved to /saved/out.txt.");
+    expect(results[0]!.content.length).toBeLessThanOrEqual(10_300);
+    // read_file stopped at a line boundary instead of being cut (and saved) by the agent
+    expect(results[2]!.content).toMatch(/\[Showing lines 1-\d+ of 600\. Use offset=\d+ to continue\.\]$/);
+    expect(results[2]!.content.length).toBeLessThanOrEqual(10_300);
+  });
+
   it("compacts old tool output when the context fills up", async () => {
     const big = ("x".repeat(99) + "\n").repeat(200);
     const script = [
@@ -171,13 +203,14 @@ describe("Agent loop", () => {
     if (compaction?.type === "compaction")
       expect(compaction.afterTokens).toBeLessThan(compaction.beforeTokens);
     const last = p.requests.at(-1)!.messages;
-    // The original task survives compaction; the oldest exchange (the 20k-char write_file call) does not.
+    // Clearing old outputs and the 20k-char write_file content is enough: nothing has to be dropped.
     expect(last[1]).toMatchObject({ role: "user" });
     expect(last[1]!.content).toContain("read big.txt several times");
-    expect(last[1]!.content).toContain("earlier messages were removed");
-    expect(last.some((m) => m.role === "assistant" && m.toolCalls.some((c) => c.name === "write_file"))).toBe(
-      false,
-    );
+    expect(last[1]!.content).not.toContain("earlier messages were removed");
+    const write = last.flatMap((m) => (m.role === "assistant" ? m.toolCalls : [])).find((c) => c.id === "w");
+    expect(write?.arguments).toEqual({ path: "big.txt" });
+    const writeResult = last.find((m) => m.role === "tool" && m.toolCallId === "w");
+    expect(writeResult?.content).toContain("[content not kept in history: 201 lines.");
   });
 
   it("stops when the model repeats the same call (loop guard)", async () => {

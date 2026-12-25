@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { closeOpenToolCalls } from "../src/agent/tool-results.js";
+import { closeOpenToolCalls, fitToolOutput } from "../src/agent/tool-results.js";
 import type { Message } from "../src/llm/types.js";
 
 const user = (content: string): Message => ({ role: "user", content });
@@ -43,5 +43,42 @@ describe("closeOpenToolCalls", () => {
       "tool:c",
       "tool:b!",
     ]);
+  });
+});
+
+describe("fitToolOutput", () => {
+  const call = { id: "c1", name: "run_command" };
+  const lines = Array.from({ length: 3000 }, (_, i) => `log line ${i}`);
+  const log = `${lines.join("\n")}\nFAILED: boom\n[exit code 1]`;
+  const file = "C:/home/.bee/projects/x/tool-output/1-run_command-c1.txt";
+
+  it("leaves output that fits alone", () => {
+    expect(fitToolOutput("short", 100, call)).toBe("short");
+  });
+
+  it("saves long output and shows its start and end under a header naming the file", () => {
+    const saved: string[] = [];
+    const out = fitToolOutput(log, 2000, call, (o, c) => {
+      saved.push(o);
+      expect(c).toBe(call);
+      return file;
+    });
+    expect(saved).toEqual([log]);
+    expect(out.length).toBeLessThanOrEqual(2000);
+    expect(
+      out.startsWith(`[Output too large (${log.length.toLocaleString("en-US")} characters, 3,002 lines). `),
+    ).toBe(true);
+    expect(out).toContain(`Full output saved to ${file}.`);
+    expect(out).toContain("log line 0\n");
+    expect(out.endsWith("FAILED: boom\n[exit code 1]")).toBe(true);
+  });
+
+  it("still gives the real size when the output could not be saved", () => {
+    const out = fitToolOutput(log, 2000, call, () => undefined);
+    expect(out).toMatch(
+      /^\[Output too large \([\d,]+ characters, 3,002 lines\)\. Only the start and the end/,
+    );
+    expect(out.length).toBeLessThanOrEqual(2000);
+    expect(fitToolOutput(log, 2000, call)).toBe(out);
   });
 });

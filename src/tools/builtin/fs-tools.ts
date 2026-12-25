@@ -8,12 +8,15 @@ import { DEFAULT_IGNORES } from "../workspace.js";
 
 const MAX_READ_LINES = 2000;
 const MAX_LINE_CHARS = 2000;
+/** Room kept free in the output budget for the "[Showing lines …]" note. */
+const TRAILER_ROOM = 100;
 
 export const readFileTool = defineTool({
   name: "read_file",
   description:
-    "Read a text file from the workspace. Returns lines prefixed with line numbers. " +
-    "Use offset/limit to page through large files. A file must be read before edit_file or write_file can change it.",
+    "Read a text file from the workspace. Returns lines prefixed with line numbers. Long files are cut at " +
+    `${MAX_READ_LINES} lines or the output size limit, whichever comes first; continue with offset. ` +
+    "A file must be read before edit_file or write_file can change it.",
   kind: "read",
   schema: z.object({
     path: z.string().describe("File path, relative to the workspace root"),
@@ -22,23 +25,33 @@ export const readFileTool = defineTool({
   }),
   summarize: (a) => `read ${a.path}`,
   async execute(a, ctx) {
-    const file = ctx.workspace.resolve(a.path);
+    const file = ctx.workspace.resolveRead(a.path);
     const buf = await readFile(file);
     if (looksBinary(buf)) return fail(`${a.path} looks like a binary file`);
     const lines = buf.toString("utf8").split(/\r?\n/);
     const start = (a.offset ?? 1) - 1;
-    const end = Math.min(lines.length, start + (a.limit ?? MAX_READ_LINES));
     if (start >= lines.length) return fail(`offset ${a.offset} is past the end (${lines.length} lines)`);
-    const body = lines
-      .slice(start, end)
-      .map(
-        (l, i) =>
-          `${String(start + i + 1).padStart(5)}\t${l.length > MAX_LINE_CHARS ? l.slice(0, MAX_LINE_CHARS) + "…" : l}`,
-      )
-      .join("\n");
-    const more = end < lines.length ? `\n[${lines.length - end} more lines; use offset=${end + 1}]` : "";
+    const last = Math.min(lines.length, start + (a.limit ?? MAX_READ_LINES));
+    // Stop at a line boundary within the output budget (as pi does), rather than let the agent cut the
+    // middle out of the file: the model then knows exactly where to continue.
+    const budget = (ctx.maxOutputChars ?? Infinity) - TRAILER_ROOM;
+    const out: string[] = [];
+    let used = 0;
+    let end = start;
+    for (; end < last; end++) {
+      const l = lines[end]!;
+      const text = `${String(end + 1).padStart(5)}\t${l.length > MAX_LINE_CHARS ? l.slice(0, MAX_LINE_CHARS) + "…" : l}`;
+      if (out.length > 0 && used + text.length + 1 > budget) break;
+      // A single line longer than the whole budget is cut, so a read always returns something.
+      out.push(text.length > budget ? `${text.slice(0, Math.max(200, budget))}…` : text);
+      used += text.length + 1;
+    }
+    const more =
+      end < lines.length
+        ? `\n[Showing lines ${start + 1}-${end} of ${lines.length}. Use offset=${end + 1} to continue.]`
+        : "";
     await ctx.files.record(file);
-    return ok(body + more);
+    return ok(out.join("\n") + more);
   },
 });
 
@@ -116,7 +129,7 @@ export const listDirTool = defineTool({
   }),
   summarize: (a) => `list ${a.path ?? "."}`,
   async execute(a, ctx) {
-    const dir = ctx.workspace.resolve(a.path);
+    const dir = ctx.workspace.resolveRead(a.path);
     const info = await stat(dir);
     if (!info.isDirectory()) return fail(`${a.path} is not a directory`);
     const entries = (await readdir(dir, { withFileTypes: true }))

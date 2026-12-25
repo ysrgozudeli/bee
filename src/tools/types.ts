@@ -24,6 +24,11 @@ export interface ToolContext {
   shell: string | true;
   /** The files the model has read this conversation (edit and write require a fresh read). */
   files: FileTracker;
+  /**
+   * The most characters of output the model will see from this call (the agent cuts longer output and saves
+   * it to a file). Tools that can stop cleanly, like read_file at a line boundary, stay within it.
+   */
+  maxOutputChars?: number;
 }
 
 export interface ToolResult {

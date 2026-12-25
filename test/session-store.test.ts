@@ -1,9 +1,10 @@
-import { appendFileSync, readFileSync, utimesSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { sessionChoice, timeAgo, transcriptReplay } from "../src/cli/render.js";
 import type { Message } from "../src/llm/types.js";
 import { encodeWorkspace, projectDir, readSession, SessionStore } from "../src/session-store.js";
+import { ToolOutputStore } from "../src/tool-output-store.js";
 import { tempDir } from "./helpers.js";
 
 // eslint-disable-next-line no-control-regex
@@ -167,5 +168,30 @@ describe("resume rendering", () => {
     expect(text).toContain("3 earlier exchange(s) not shown");
     expect(text).not.toContain("p2");
     expect(text).toContain("p4");
+  });
+});
+
+describe("ToolOutputStore", () => {
+  it("saves outputs under the folder, returns a forward-slash path, and removes old ones", () => {
+    const dir = path.join(tempDir(), "tool-output");
+    mkdirSync(dir, { recursive: true });
+    const stale = path.join(dir, "old.txt");
+    writeFileSync(stale, "old");
+    const monthAgo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    utimesSync(stale, monthAgo, monthAgo);
+
+    const store = new ToolOutputStore(dir);
+    const file = store.save("full output", { id: "call/1:x", name: "run_command" });
+    expect(file).toBeDefined();
+    expect(file).not.toContain("\\");
+    expect(path.basename(file!)).toMatch(/^\d+-run_command-call1x\.txt$/);
+    expect(readFileSync(file!, "utf8")).toBe("full output");
+    expect(existsSync(stale)).toBe(false);
+  });
+
+  it("returns undefined when it cannot save", () => {
+    const blocker = path.join(tempDir(), "a-file");
+    writeFileSync(blocker, "");
+    expect(new ToolOutputStore(path.join(blocker, "sub")).save("x", { id: "1", name: "t" })).toBeUndefined();
   });
 });

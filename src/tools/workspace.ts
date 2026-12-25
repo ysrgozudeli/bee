@@ -20,33 +20,52 @@ export const DEFAULT_IGNORES = new Set([
 ]);
 
 /**
- * The sandbox root. Every path a tool touches goes through `resolve`, which rejects anything that escapes
- * the workspace (via `..`, absolute paths elsewhere, or symlinks pointing outside).
+ * The sandbox root. Every path a tool touches goes through `resolve` (or `resolveRead` for tools that only
+ * read), which rejects anything that escapes the workspace (via `..`, absolute paths elsewhere, or symlinks
+ * pointing outside).
  */
 export class Workspace {
   readonly root: string;
+  /** Directories outside the workspace that read tools may also use (e.g. saved tool output). */
+  private readonly readRoots: string[];
 
-  constructor(root: string) {
+  constructor(root: string, opts: { readRoots?: readonly string[] } = {}) {
     this.root = realpathSync(path.resolve(root));
+    this.readRoots = (opts.readRoots ?? []).map((r) => path.resolve(r));
   }
 
+  /** A path a tool may write (or read): inside the workspace only. */
   resolve(p: string | undefined): string {
-    const target = path.resolve(this.root, p ?? ".");
-    if (!this.contains(target)) throw new ToolError(`path "${p}" is outside the workspace (${this.root})`);
-    // Resolve symlinks on the deepest existing ancestor so a link can't smuggle us out.
-    const real = realpathOfExistingAncestor(target);
-    if (!this.contains(real)) throw new ToolError(`path "${p}" resolves outside the workspace via a symlink`);
-    return target;
+    return this.check(p, [this.root]);
+  }
+
+  /** A path a read-only tool may use: inside the workspace or one of the extra read roots. */
+  resolveRead(p: string | undefined): string {
+    return this.check(p, [this.root, ...this.readRoots]);
   }
 
   relative(abs: string): string {
-    return path.relative(this.root, abs).split(path.sep).join("/") || ".";
+    const rel = path.relative(this.root, abs);
+    // Outside the workspace (a read root): the absolute path, so the model can use it again.
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return abs.split(path.sep).join("/");
+    return rel.split(path.sep).join("/") || ".";
   }
 
-  private contains(abs: string): boolean {
-    const rel = path.relative(this.root, abs);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  private check(p: string | undefined, roots: readonly string[]): string {
+    const target = path.resolve(this.root, p ?? ".");
+    if (!roots.some((r) => contains(r, target)))
+      throw new ToolError(`path "${p}" is outside the workspace (${this.root})`);
+    // Resolve symlinks on the deepest existing ancestor so a link can't smuggle us out.
+    const real = realpathOfExistingAncestor(target);
+    if (!roots.some((r) => contains(realpathOfExistingAncestor(r), real)))
+      throw new ToolError(`path "${p}" resolves outside the workspace via a symlink`);
+    return target;
   }
+}
+
+function contains(root: string, abs: string): boolean {
+  const rel = path.relative(root, abs);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 function realpathOfExistingAncestor(p: string): string {

@@ -105,8 +105,10 @@ interface ChatFlags extends CommonFlags {
 
 function sessionOptions(f: CommonFlags, extra: Partial<SessionOptions> = {}): SessionOptions {
   const privacy = f.cloud ? "cloud-allowed" : f.privacy;
+  const workspace = path.resolve(f.cwd ?? process.cwd());
   return {
-    workspace: path.resolve(f.cwd ?? process.cwd()),
+    workspace,
+    toolOutputDir: path.join(projectDir(userConfigDir(), workspace), "tool-output"),
     ...(f.config ? { configPath: path.resolve(f.config) } : {}),
     ...(f.trustProject ? { trustProject: true } : {}),
     ...(f.yes ? { permissionMode: "auto" as const } : f.mode ? { permissionMode: f.mode } : {}),
@@ -553,7 +555,9 @@ async function slashCommand(
       if (!mode) {
         if (!choose) {
           for (const m of PERMISSION_MODES)
-            console.log(`  ${m.mode === current ? pc.bold("●") : muted("○")} ${m.mode}  ${muted(m.description)}`);
+            console.log(
+              `  ${m.mode === current ? pc.bold("●") : muted("○")} ${m.mode}  ${muted(m.description)}`,
+            );
           console.log(muted("  /mode <name> switches · shift+tab cycles"));
           return false;
         }

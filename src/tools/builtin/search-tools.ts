@@ -18,7 +18,7 @@ export const globTool = defineTool({
   }),
   summarize: (a) => `glob ${a.pattern}`,
   async execute(a, ctx) {
-    const base = ctx.workspace.resolve(a.path);
+    const base = ctx.workspace.resolveRead(a.path);
     const re = globToRegExp(a.pattern);
     const hits: string[] = [];
     for await (const file of walkFiles(base, ctx.signal)) {
@@ -57,7 +57,7 @@ export const grepTool = defineTool({
       return fail(`invalid regex: ${(e as Error).message}`);
     }
     const filter = a.glob ? globToRegExp(a.glob) : undefined;
-    const base = ctx.workspace.resolve(a.path);
+    const base = ctx.workspace.resolveRead(a.path);
     const out: string[] = [];
     for await (const file of walkFiles(base, ctx.signal)) {
       const rel = ctx.workspace.relative(file);

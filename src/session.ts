@@ -19,6 +19,7 @@ import { builtinTools } from "./tools/builtin/index.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { defaultShell } from "./tools/shell.js";
 import { Workspace } from "./tools/workspace.js";
+import { ToolOutputStore } from "./tool-output-store.js";
 
 export interface SessionOptions {
   workspace: string;
@@ -32,6 +33,8 @@ export interface SessionOptions {
   minimal?: boolean;
   /** The saved conversation's id, which names its trace file (default: a fresh id). */
   sessionId?: string;
+  /** Where output too long for the model is saved for it to read (default: not saved, only cut). */
+  toolOutputDir?: string;
 }
 
 export interface Session {
@@ -61,7 +64,9 @@ export async function createSession(opts: SessionOptions): Promise<Session> {
   });
   const { config } = loaded;
   const warnings = [...loaded.warnings];
-  const workspace = new Workspace(opts.workspace);
+  const outputStore = opts.toolOutputDir ? new ToolOutputStore(opts.toolOutputDir) : undefined;
+  // Read tools may open saved outputs, which live outside the workspace.
+  const workspace = new Workspace(opts.workspace, { readRoots: outputStore ? [outputStore.dir] : [] });
 
   // ---- providers ----
   const late: { agent?: Agent } = {}; // the agent is created after its providers
@@ -171,6 +176,7 @@ export async function createSession(opts: SessionOptions): Promise<Session> {
     tools,
     permissions,
     plugins,
+    ...(outputStore ? { saveToolOutput: (output, call) => outputStore.save(output, call) } : {}),
   });
   late.agent = agent;
 

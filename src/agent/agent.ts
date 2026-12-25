@@ -19,13 +19,12 @@ import type { BeePlugin } from "../plugins.js";
 import { NoEligibleModelError, type ModelProfile } from "../routing/types.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import { ToolError, type ToolResult } from "../tools/types.js";
-import { truncateMiddle } from "../tools/util.js";
 import type { Workspace } from "../tools/workspace.js";
 import { SummaryCompaction, type CompactionResult, type CompactionStrategy } from "./context.js";
 import type { AgentEvent, AgentListener, StopReason } from "./events.js";
 import { AUTO, type ModelSelection, type ModelSelector, type SelectionHints } from "./model-selector.js";
 import { buildSystemPrompt } from "./system-prompt.js";
-import { closeOpenToolCalls, notRunResult } from "./tool-results.js";
+import { closeOpenToolCalls, fitToolOutput, notRunResult, type SaveToolOutput } from "./tool-results.js";
 import { FileTracker } from "../tools/file-tracker.js";
 
 export interface AgentSettings {
@@ -57,6 +56,8 @@ export interface AgentDeps {
   permissions: PermissionPolicy;
   plugins?: readonly BeePlugin[];
   compaction?: CompactionStrategy;
+  /** Saves output too long for the model to a file it can read later (see `fitToolOutput`). Optional. */
+  saveToolOutput?: SaveToolOutput;
 }
 
 export interface RunOptions {
@@ -463,12 +464,12 @@ export class Agent {
                 output: `You already called ${call.name} with these exact arguments ${repeats - 1} times and the result is in the conversation above. Do not call it again; use that result, try something different, or give your final answer.`,
                 isError: true,
               }
-            : await this.runTool(call, signal);
+            : await this.runTool(call, signal, this.toolOutputCap(model));
         this.history.push({
           role: "tool",
           toolCallId: call.id,
           toolName: call.name,
-          content: truncateMiddle(result.output, this.toolOutputCap(model)),
+          content: fitToolOutput(result.output, this.toolOutputCap(model), call, this.deps.saveToolOutput),
           isError: result.isError === true,
         });
         checkpoint();
@@ -542,7 +543,7 @@ export class Agent {
     return response;
   }
 
-  private async runTool(call: ToolCall, signal: AbortSignal): Promise<ToolResult> {
+  private async runTool(call: ToolCall, signal: AbortSignal, maxOutputChars: number): Promise<ToolResult> {
     const tool = this.deps.tools.get(call.name);
     if (!tool) {
       const result = {
@@ -591,6 +592,7 @@ export class Agent {
         commandTimeoutMs: this.deps.settings.commandTimeoutMs,
         shell: this.deps.settings.shell,
         files: this.files,
+        maxOutputChars,
       });
     } catch (err) {
       result = {

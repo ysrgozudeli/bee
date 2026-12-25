@@ -15,7 +15,7 @@ npm install -g https://github.com/ysrgozudeli/bee/releases/latest/download/bee.t
 attached as `bee-<version>.tgz`:
 
 ```bash
-npm install -g https://github.com/ysrgozudeli/bee/releases/download/v0.2.2/bee-0.2.2.tgz
+npm install -g https://github.com/ysrgozudeli/bee/releases/download/v0.2.3/bee-0.2.3.tgz
 ```
 
 **From source** (to change bee, or to run unreleased work):

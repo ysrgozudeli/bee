@@ -103,8 +103,21 @@ Before each model call, the agent estimates the size of the next request: the mo
 (minus the reserved output), the agent shrinks the history down to `compactTo × window` (default 0.45),
 cheapest step first:
 
-1. clear old tool outputs, each replaced by a one-line gist of the call and its result
-   (`[old output cleared: read_file src/a.ts, 706 lines; …]`); the model can re-run a tool;
+1. clear what old tool calls left behind, keeping the calls themselves (`clearOldToolOutputs`):
+   - outputs over 400 chars become a one-line gist of the call and its result
+     (`[old output cleared: read_file src/a.ts, 706 lines; …]`); the model can re-run a tool;
+   - big inputs of `write_file` (`content`), `edit_file` (`old_string`, `new_string`) and `run_command`
+     (`command`) are removed from the call, and the result says so. A written file gets a code-built
+     outline: `[content not kept in history: 512 lines, defines retry, Backoff. Read the file if you need
+     it.]`. The key is dropped rather than replaced by a placeholder, which a small model might copy into
+     its next call. Claude Code clears the inputs of the same tools (`clear_tool_inputs`).
+
+   The last 3 results stay as they are, and fewer when they would take more than a quarter of the window
+   (three results at the size limit fill almost half of a small model's window); the newest always stays.
+   This step runs only inside compaction, where the history is rewritten anyway: editing history at any
+   other moment would lose the prompt cache (or a local server's KV cache) from that point. The system
+   prompt tells the model that old outputs and written contents go away, and to read a file again rather
+   than answer from memory;
 2. summarise the old part with the running model and keep the recent part verbatim (`SummaryCompaction`).
    The summary request is the same system prompt, tools and history the last call sent, plus one
    instruction, so it is read from the prompt cache. The summary message holds the model's structured
@@ -138,6 +151,18 @@ such as a server that leaves out its cached prefix, are ignored.
 
 **One tool result** may take at most ~15% of the model's usable window (and never more than
 `toolOutputMaxChars`), so on a 16k model a long command output no longer fills a third of the window.
+Longer output is not simply lost (`fitToolOutput` in `src/agent/tool-results.ts`):
+
+- the model sees a header with the real size, then the start and the end (the middle of a log is rarely
+  what matters), as Codex does;
+- the full output is saved to `~/.bee/projects/<folder>/tool-output/` and the header names the file, as
+  Claude Code and pi do, so the model can `read_file` or `grep` the part it needs. The agent core does no
+  I/O: it gets a `saveToolOutput` function from the CLI wiring (`ToolOutputStore`, which also deletes
+  files older than 30 days). Read-only tools may open that folder through `Workspace.resolveRead`; no
+  tool may write there;
+- tools that can stop cleanly stay within the limit themselves: they get it as `ctx.maxOutputChars`.
+  `read_file` stops at a line boundary and ends with `[Showing lines 1-180 of 900. Use offset=181 to
+  continue.]` (as pi does), instead of having the middle of the file cut out.
 
 The next steps are memory across conversations and session housekeeping (retention, titles).
 
@@ -147,6 +172,8 @@ Like Claude Code, bee keeps what it remembers about a workspace in its own folde
 `~/.bee/projects/<encoded path>/` (`D:\STARTUP\bee` → `D--STARTUP-bee`):
 
 - `history`: prompts typed in the REPL, for ↑/↓ and `/history`.
+- `tool-output/`: full outputs that were too long for the model (see "Context management"), kept for
+  30 days.
 - `<session-id>.jsonl`: one saved conversation per session (a meta line, then one neutral `Message` per
   line). The file is append-only, so the full transcript survives compaction: on the agent's `compaction`
   event the CLI calls `markCompacted`, which appends a `compact` line holding the new model-visible
@@ -162,7 +189,7 @@ the workspace sandbox — it lives in the CLI wiring, so the agent core stays I/
 
 | Layer | Protects against |
 |---|---|
-| Workspace sandbox | tools reading or writing outside the project (`..`, absolute paths, symlinks) |
+| Workspace sandbox | tools reading or writing outside the project (`..`, absolute paths, symlinks); read-only tools may also open saved tool output |
 | Permission policy | unreviewed edits or commands (ask / accept-edits / auto / read-only) |
 | Command deny-list | catastrophic commands, even in auto mode |
 | Web guard (SSRF) | `web_fetch` reaching localhost, private ranges or cloud metadata; every redirect is re-checked |

@@ -13,7 +13,8 @@ bee is a TypeScript (ESM, Node ≥ 20.10) coding agent. Read `docs/ARCHITECTURE.
   and render it in `src/cli/render.ts`.
 - Tools return errors as `ToolResult`s with `isError: true`, written for the model to read. Throw only
   `ToolError` for expected failures.
-- Every file path a tool touches goes through `Workspace.resolve`.
+- Every file path a tool touches goes through `Workspace.resolve` (`resolveRead` for read-only tools,
+  which may also open saved tool output).
 - The router stays pure (no I/O). Availability information is passed in.
 - New behaviour needs a unit test. Use `FakeProvider` from `test/helpers.ts` to script model responses.
 - Keep the system prompt and tool list stable within a session (for prompt caching).

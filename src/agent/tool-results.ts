@@ -1,4 +1,5 @@
 import type { Message, ToolCall } from "../llm/types.js";
+import { truncateMiddle } from "../tools/util.js";
 
 /** The result recorded for a call the agent skipped because the user interrupted the turn. */
 export const notRunResult = (call: ToolCall): Message => ({
@@ -48,3 +49,35 @@ export function closeOpenToolCalls(history: readonly Message[]): readonly Messag
   }
   return out ?? history;
 }
+
+/**
+ * Saves a tool's full output when it is too long to show, and returns where (an absolute path read tools can
+ * open), or undefined if it could not be saved. Implemented outside the agent core (`ToolOutputStore`).
+ */
+export type SaveToolOutput = (output: string, call: { id: string; name: string }) => string | undefined;
+
+/**
+ * Fits a tool's output into `maxChars` for the model. Longer output keeps its start and end (the middle of a
+ * log is rarely what matters) under a header with its real size, as Codex does; when `save` stores the
+ * full output, the header names the file, so the model can read or grep the part it needs (as Claude Code
+ * and pi do) instead of losing it.
+ */
+export function fitToolOutput(
+  output: string,
+  maxChars: number,
+  call: { id: string; name: string },
+  save?: SaveToolOutput,
+): string {
+  if (output.length <= maxChars) return output;
+  const lines = output.split("\n").length;
+  const size = `${output.length.toLocaleString("en-US")} characters, ${lines.toLocaleString("en-US")} lines`;
+  const file = save?.(output, call);
+  const header = file
+    ? `[Output too large (${size}). Full output saved to ${file}. Only the start and the end are shown ` +
+      `below; use read_file with offset or grep on that file for the rest.]\n`
+    : `[Output too large (${size}). Only the start and the end are shown below.]\n`;
+  return header + truncateMiddle(output, Math.max(0, maxChars - header.length - CUT_MARKER_ROOM));
+}
+
+/** Room for the "[... N characters truncated ...]" line `truncateMiddle` adds on top of what it keeps. */
+const CUT_MARKER_ROOM = 60;

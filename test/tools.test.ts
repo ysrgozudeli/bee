@@ -33,6 +33,23 @@ describe("workspace sandbox", () => {
     expect(() => ctx.workspace.resolve("../outside.txt")).toThrow(/outside the workspace/);
     expect(() => ctx.workspace.resolve(path.parse(dir).root + "etc/passwd")).toThrow(/outside/);
   });
+
+  it("lets read tools, and only read tools, into the extra read roots", async () => {
+    const saved = tempDir();
+    writeFileSync(path.join(saved, "out.txt"), "first\nthe needle\nlast\n");
+    const file = path.join(saved, "out.txt").split(path.sep).join("/");
+    const workspace = new Workspace(dir, { readRoots: [saved] });
+    const readCtx = { ...ctx, workspace };
+    expect(() => workspace.resolve(file)).toThrow(/outside the workspace/);
+    expect(workspace.resolveRead(file)).toBe(path.resolve(file));
+    const r = await readFileTool.execute(readFileTool.parse({ path: file, offset: 2, limit: 1 }), readCtx);
+    expect(r.output).toContain("2\tthe needle");
+    // grep accepts a single file as its path
+    const g = await grepTool.execute(grepTool.parse({ pattern: "needle", path: file }), readCtx);
+    expect(g.output).toBe(`${file}:2: the needle`);
+    const w = writeFileTool.execute(writeFileTool.parse({ path: file, content: "x" }), readCtx);
+    await expect(w).rejects.toThrow(/outside the workspace/);
+  });
 });
 
 describe("file tools", () => {
@@ -42,6 +59,37 @@ describe("file tools", () => {
   });
 
   const read = (p: string) => readFileTool.execute(readFileTool.parse({ path: p }), ctx);
+
+  it("stops at a line boundary within the output budget and says where to continue", async () => {
+    const lines = Array.from({ length: 100 }, (_, i) => `line ${i + 1} ${"z".repeat(40)}`);
+    writeFileSync(path.join(dir, "long.txt"), lines.join("\n"));
+    const r = await readFileTool.execute(readFileTool.parse({ path: "long.txt" }), {
+      ...ctx,
+      maxOutputChars: 1000,
+    });
+    expect(r.output.length).toBeLessThanOrEqual(1000);
+    const shown = r.output.split("\n").filter((l) => /^\s+\d+\t/.test(l));
+    expect(shown.length).toBeGreaterThan(5);
+    expect(shown.at(-1)).toBe(`${String(shown.length).padStart(5)}\t${lines[shown.length - 1]}`);
+    expect(
+      r.output.endsWith(
+        `[Showing lines 1-${shown.length} of 100. Use offset=${shown.length + 1} to continue.]`,
+      ),
+    ).toBe(true);
+    // without a budget, the line limit applies as before
+    const ten = await readFileTool.execute(readFileTool.parse({ path: "long.txt", limit: 10 }), ctx);
+    expect(ten.output).toContain("[Showing lines 1-10 of 100. Use offset=11 to continue.]");
+  });
+
+  it("cuts a single line longer than the budget instead of returning nothing", async () => {
+    writeFileSync(path.join(dir, "min.js"), `${"m".repeat(1900)}\nnext`);
+    const r = await readFileTool.execute(readFileTool.parse({ path: "min.js" }), {
+      ...ctx,
+      maxOutputChars: 600,
+    });
+    expect(r.output).toMatch(/^\s+1\tm+…\n\[Showing lines 1-1 of 2\. Use offset=2 to continue\.\]$/);
+    expect(r.output.length).toBeLessThanOrEqual(600);
+  });
 
   it("edits a unique string and refuses ambiguous ones", async () => {
     await read("src/a.ts");

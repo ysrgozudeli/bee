@@ -7,6 +7,7 @@ import {
   clearOldToolOutputs,
   findCutPoint,
   isSummaryMessage,
+  outline,
   SUMMARY_HEADER,
   SummaryCompaction,
   type CompactionInput,
@@ -91,6 +92,86 @@ describe("clearOldToolOutputs", () => {
   it("returns the same array when nothing is cleared", () => {
     const msgs = [user("hi"), reply("hello")];
     expect(clearOldToolOutputs(msgs)).toBe(msgs);
+  });
+
+  it("drops big inputs of old write, edit and command calls and says so in their results", () => {
+    const code = "export function retry() {}\nexport class Backoff {}\nconst DEFAULT_TIMEOUT = 5;\n".repeat(
+      10,
+    );
+    const recent = ["r1", "r2", "r3"].flatMap((id) => [
+      call(id, "read_file", { path: id }),
+      result(id, "read_file", "ok"),
+    ]);
+    const msgs: Message[] = [
+      user("go"),
+      call("w", "write_file", { path: "src/retry.ts", content: code }),
+      result("w", "write_file", "wrote 31 lines to src/retry.ts"),
+      call("e", "edit_file", {
+        path: "src/retry.ts",
+        old_string: "a".repeat(300),
+        new_string: "b".repeat(300),
+      }),
+      result("e", "edit_file", "edited src/retry.ts (1 replacement)"),
+      call("c", "run_command", { command: `node -e "${"x".repeat(500)}"` }),
+      result("c", "run_command", "[exit code 0]"),
+      call("s", "write_file", { path: "small.txt", content: "tiny" }),
+      result("s", "write_file", "wrote 1 lines to small.txt"),
+      ...recent,
+    ];
+    const out = clearOldToolOutputs(msgs);
+    const args = (i: number) => (out[i]!.role === "assistant" ? out[i]!.toolCalls[0]!.arguments : undefined);
+    // the key is removed, not replaced by a placeholder a small model could copy
+    expect(args(1)).toEqual({ path: "src/retry.ts" });
+    expect(out[2]!.content).toBe(
+      "wrote 31 lines to src/retry.ts\n[content not kept in history: 31 lines, defines retry, Backoff, " +
+        "DEFAULT_TIMEOUT. Read the file if you need it.]",
+    );
+    expect(args(3)).toEqual({ path: "src/retry.ts" });
+    expect(out[4]!.content).toContain("[old_string and new_string not kept in history.");
+    expect(args(5)).toEqual({});
+    expect(out[6]!.content).toMatch(/^\[exit code 0\]\n\[command not kept in history: node -e "x+…\]$/);
+    expect(out[7]).toBe(msgs[7]); // small inputs stay
+    expect(out.slice(-6)).toEqual(recent);
+    // running it again changes nothing
+    expect(clearOldToolOutputs(out)).toBe(out);
+  });
+
+  it("keeps the recent inputs of write calls", () => {
+    const msgs: Message[] = [
+      user("go"),
+      call("w", "write_file", { path: "a.ts", content: "x\n".repeat(500) }),
+      result("w", "write_file", "wrote 501 lines to a.ts"),
+    ];
+    expect(clearOldToolOutputs(msgs)).toBe(msgs);
+  });
+
+  it("keeps fewer than three recent results when they would fill a quarter of the window", () => {
+    const big = "y".repeat(3500); // ~1000 tokens
+    const msgs: Message[] = [
+      user("go"),
+      ...["a", "b", "c"].flatMap((id) => [call(id, "read_file", { path: id }), result(id, "read_file", big)]),
+    ];
+    // window 6000: a quarter is 1500 tokens, room for one result; the newest always stays
+    const out = clearOldToolOutputs(msgs, { windowTokens: 6000 });
+    expect(out[2]!.content).toMatch(/^\[old output cleared: read_file a/);
+    expect(out[4]!.content).toMatch(/^\[old output cleared: read_file b/);
+    expect(out[6]!.content).toBe(big);
+    expect(clearOldToolOutputs(msgs, { windowTokens: 1000 })[6]!.content).toBe(big);
+    expect(clearOldToolOutputs(msgs, { windowTokens: 100_000 })).toBe(msgs);
+  });
+});
+
+describe("outline", () => {
+  it("lists top-level declarations across languages", () => {
+    expect(outline("export async function load() {}\n  const inner = 1;\ninterface Opts {}\n")).toBe(
+      "load, Opts",
+    );
+    expect(outline("def main():\n    pass\nclass Parser:\n")).toBe("main, Parser");
+    expect(outline("pub fn run() {}\npub(crate) struct State;\nfunc Serve() {}\n")).toBe("run, State, Serve");
+    expect(outline("public final class App {}\n")).toBe("App");
+    expect(outline("just text\n")).toBe("");
+    const many = Array.from({ length: 10 }, (_, i) => `const v${i} = ${i};`).join("\n");
+    expect(outline(many)).toBe("v0, v1, v2, v3, v4, v5, v6, v7, …");
   });
 });
 
@@ -328,12 +409,8 @@ describe("SummaryCompaction", () => {
     expect(r.warnings).toEqual([]);
     expect(r.afterTokens).toBeLessThanOrEqual(6000);
     // Every original message went into the summary or is still there.
-    const keptIds = new Set(
-      r.messages.flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])),
-    );
-    const coveredIds = new Set(
-      summarised.flat().flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])),
-    );
+    const keptIds = new Set(r.messages.flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])));
+    const coveredIds = new Set(summarised.flat().flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])));
     for (let i = 0; i < 10; i++) expect(keptIds.has(`r${i}`) || coveredIds.has(`r${i}`)).toBe(true);
   });
 
@@ -495,7 +572,14 @@ describe("Agent with summarising compaction", () => {
     (agent as unknown as { compaction: { compact(i: CompactionInput): Promise<unknown> } }).compaction = {
       async compact(i: CompactionInput) {
         seen.push(i);
-        return { messages: i.messages, beforeTokens: 0, afterTokens: 0, strategy: "none", summarized: false, warnings: [] };
+        return {
+          messages: i.messages,
+          beforeTokens: 0,
+          afterTokens: 0,
+          strategy: "none",
+          summarized: false,
+          warnings: [],
+        };
       },
     };
     for (let i = 0; i < 12 && seen.length === 0; i++) await agent.run(`prompt ${i}`);

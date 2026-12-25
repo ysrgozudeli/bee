@@ -1,4 +1,4 @@
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_IGNORES } from "./workspace.js";
 
@@ -10,12 +10,13 @@ export function truncateMiddle(text: string, maxChars: number): string {
   return `${text.slice(0, head)}\n\n[... ${text.length - maxChars} characters truncated ...]\n\n${text.slice(-tail)}`;
 }
 
-/** Depth-first walk yielding file paths, skipping ignored directories. */
+/** Depth-first walk yielding file paths, skipping ignored directories. A file path yields just that file. */
 export async function* walkFiles(dir: string, signal?: AbortSignal): AsyncGenerator<string> {
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
   } catch {
+    if (await stat(dir).then((s) => s.isFile(), () => false)) yield dir;
     return;
   }
   entries.sort((a, b) => a.name.localeCompare(b.name));

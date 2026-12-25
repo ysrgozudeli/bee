@@ -72,23 +72,132 @@ const MODIFY_TOOLS = new Set(["write_file", "edit_file"]);
 // ---- the two cheap steps, shared by both strategies ---------------------------------------------------------
 
 /**
- * Replaces tool results older than the last 3 and over 400 chars with a one-line gist of the call and its
- * result (`[old output cleared: read_file src/a.ts, 706 lines]`). The call itself stays, so the model knows
- * what it did and can run it again. Returns the same array when nothing was cleared.
+ * Big arguments of old calls that need not stay in the history: what was written is in the file (read it
+ * again), and a command's output says what it did. Claude Code clears the inputs of the same tools (Write,
+ * Edit, Bash) when it clears old tool results.
  */
-export function clearOldToolOutputs(messages: readonly Message[]): readonly Message[] {
-  const calls = new Map<string, ToolCall>();
-  for (const m of messages) if (m.role === "assistant") for (const c of m.toolCalls) calls.set(c.id, c);
+const CLEARABLE_INPUTS: Readonly<Record<string, readonly string[]>> = {
+  write_file: ["content"],
+  edit_file: ["old_string", "new_string"],
+  run_command: ["command"],
+};
+
+/**
+ * Clears what old tool calls left in the history, keeping the calls themselves, so the model knows what it
+ * did and can run a call again:
+ *  - results over 400 chars become a one-line gist of the call and its result
+ *    (`[old output cleared: read_file src/a.ts, 706 lines; …]`);
+ *  - big inputs of write_file, edit_file and run_command are removed from the call (the key is dropped, not
+ *    replaced by a placeholder a small model might copy), and the result says so.
+ * The last 3 results stay as they are, and fewer when they would take more than a quarter of the window
+ * (`windowTokens`): on a small model three results at the size limit would fill half of it. The newest
+ * result always stays. Runs only during compaction, when the history is rewritten anyway, so it costs no
+ * extra prompt-cache misses. Returns the same array when nothing changed.
+ */
+export function clearOldToolOutputs(
+  messages: readonly Message[],
+  opts: { windowTokens?: number } = {},
+): readonly Message[] {
+  const calls = new Map<string, { call: ToolCall; at: number }>();
+  messages.forEach((m, at) => {
+    if (m.role === "assistant") for (const call of m.toolCalls) calls.set(call.id, { call, at });
+  });
   const toolIdx = messages.flatMap((m, i) => (m.role === "tool" ? [i] : []));
+  const old = toolIdx.slice(0, toolIdx.length - keptResults(messages, toolIdx, calls, opts.windowTokens));
   let out: Message[] | undefined;
-  for (const i of toolIdx.slice(0, -KEEP_RECENT_TOOL_RESULTS)) {
+  for (const i of old) {
     const m = messages[i]!;
-    if (m.role !== "tool" || m.content.length <= CLEAR_ABOVE_CHARS || m.content.startsWith("[old output"))
-      continue;
+    if (m.role !== "tool") continue;
+    const found = calls.get(m.toolCallId);
+    let content = m.content;
+    if (content.length > CLEAR_ABOVE_CHARS && !content.startsWith("[old output"))
+      content = toolGist(found?.call, m.toolName, content, m.isError);
+    const cleared = found && clearInputs(found.call);
+    if (cleared) {
+      content += `\n${cleared.note}`;
+      out ??= [...messages];
+      const owner = out[found.at]!;
+      if (owner.role === "assistant")
+        out[found.at] = {
+          ...owner,
+          toolCalls: owner.toolCalls.map((c) => (c.id === found.call.id ? cleared.call : c)),
+        };
+    }
+    if (content === m.content) continue;
     out ??= [...messages];
-    out[i] = { ...m, content: toolGist(calls.get(m.toolCallId), m.toolName, m.content, m.isError) };
+    out[i] = { ...m, content };
   }
   return out ?? messages;
+}
+
+/** How many of the newest tool results stay verbatim: at most 3, within a quarter of the window. */
+function keptResults(
+  messages: readonly Message[],
+  toolIdx: readonly number[],
+  calls: ReadonlyMap<string, { call: ToolCall }>,
+  windowTokens: number | undefined,
+): number {
+  const budget = windowTokens ? windowTokens * KEEP_RECENT_WINDOW_SHARE : Infinity;
+  let kept = 0;
+  let used = 0;
+  for (let k = toolIdx.length - 1; k >= 0 && kept < KEEP_RECENT_TOOL_RESULTS; k--) {
+    const m = messages[toolIdx[k]!]!;
+    if (m.role !== "tool") break;
+    const call = calls.get(m.toolCallId)?.call;
+    const tokens = estimateTextTokens(m.content) + (call ? estimateTextTokens(inputText(call)) : 0);
+    if (kept > 0 && used + tokens > budget) break;
+    kept++;
+    used += tokens;
+  }
+  return kept;
+}
+
+/** The clearable inputs of a call, joined (empty for tools without any). */
+const inputText = (call: ToolCall): string =>
+  (CLEARABLE_INPUTS[call.name] ?? [])
+    .map((k) => call.arguments[k])
+    .filter((v): v is string => typeof v === "string")
+    .join("\n");
+
+/** The call without its big inputs, and the note for its result; undefined when there is nothing to clear. */
+function clearInputs(call: ToolCall): { call: ToolCall; note: string } | undefined {
+  const keys = CLEARABLE_INPUTS[call.name];
+  const text = inputText(call);
+  if (!keys || text.length <= CLEAR_ABOVE_CHARS) return undefined;
+  const args = { ...call.arguments };
+  for (const k of keys) delete args[k];
+  let note: string;
+  if (call.name === "write_file") {
+    const lines = text.split("\n").length;
+    const names = outline(text);
+    note =
+      `[content not kept in history: ${lines} line${lines === 1 ? "" : "s"}` +
+      `${names ? `, defines ${names}` : ""}. Read the file if you need it.]`;
+  } else if (call.name === "edit_file") {
+    note = "[old_string and new_string not kept in history. Read the file if you need it.]";
+  } else {
+    note = `[command not kept in history: ${oneLine(text, 80)}]`;
+  }
+  return { call: { ...call, arguments: args }, note };
+}
+
+/** Top-level declarations (TS/JS, Python, Rust, Go, Java/Kotlin...), matched at the start of a line. */
+const DECLARATION =
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:(?:public|private|protected|internal|abstract|static|final|sealed|data|async|pub(?:\([^)]*\))?)\s+)*(?:function\*?|class|interface|type|enum|const|let|var|def|fn|func|struct|trait|object|record|module)\s+([A-Za-z_$][\w$]*)/;
+const OUTLINE_MAX_NAMES = 8;
+
+/**
+ * The names a written file declares at top level (`retry, Backoff, DEFAULT_TIMEOUT`), built by code so it
+ * cannot be wrong about what is there; it tells the model which file to read for a later question.
+ */
+export function outline(text: string): string {
+  const names: string[] = [];
+  for (const line of text.split("\n")) {
+    const name = DECLARATION.exec(line)?.[1];
+    if (name && !names.includes(name)) names.push(name);
+  }
+  const shown = names.slice(0, OUTLINE_MAX_NAMES).join(", ");
+  return names.length > OUTLINE_MAX_NAMES ? `${shown}, …` : shown;
 }
 
 /** `[old output cleared: run_command npm test, exit 1]`: what was called and what came back, in one line. */
@@ -154,7 +263,7 @@ export class DefaultCompaction implements CompactionStrategy {
   async compact(input: CompactionInput): Promise<CompactionResult> {
     const { tools, targetTokens } = input;
     const beforeTokens = estimateConversationTokens(input.messages, tools);
-    let out = [...clearOldToolOutputs(input.messages)];
+    let out = [...clearOldToolOutputs(input.messages, windowOf(input))];
     const steps = ["clear-tool-output"];
     const drop = dropOldest(out, tools, targetTokens);
     if (drop) {
@@ -373,7 +482,7 @@ export class SummaryCompaction implements CompactionStrategy {
     };
 
     // 1. clear old tool outputs
-    const cleared = clearOldToolOutputs(original);
+    const cleared = clearOldToolOutputs(original, windowOf(input));
     if (!input.force && estimateConversationTokens(cleared, tools) <= targetTokens)
       return done(cleared, false);
 
@@ -397,7 +506,7 @@ export class SummaryCompaction implements CompactionStrategy {
     if (summarized && estimateConversationTokens(result, tools) > ceiling) {
       const fixed = estimateConversationTokens([], tools);
       const keep = Math.max(0, targetTokens - fixed - estimateMessageTokens(result[0]!));
-      const again = await this.summarise(input, result, clearOldToolOutputs(result), keep);
+      const again = await this.summarise(input, result, clearOldToolOutputs(result, windowOf(input)), keep);
       if (again.messages) {
         result = again.messages;
         steps.push("summary");
@@ -517,6 +626,9 @@ export class SummaryCompaction implements CompactionStrategy {
 }
 
 const unique = (xs: string[]) => [...new Set(xs)];
+
+const windowOf = (input: CompactionInput) =>
+  input.windowTokens === undefined ? {} : { windowTokens: input.windowTokens };
 
 /** Token budget for the user's own words in a summary message. */
 const userBudget = (window: number) =>

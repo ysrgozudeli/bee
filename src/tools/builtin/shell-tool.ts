@@ -3,7 +3,11 @@ import { z } from "zod";
 import { defineTool, ok, fail } from "../types.js";
 import { truncateMiddle } from "../util.js";
 
-const MAX_OUTPUT_CHARS = 30_000;
+/**
+ * Output kept in memory. What the model sees is cut later by the agent to its per-model limit, and the full
+ * output is saved to a file it can read, so keep far more than that (only a runaway command hits this).
+ */
+const MAX_KEPT_CHARS = 1_000_000;
 
 export const runCommandTool = defineTool({
   name: "run_command",
@@ -31,7 +35,7 @@ export const runCommandTool = defineTool({
       let output = "";
       const append = (d: Buffer) => {
         output += d.toString("utf8");
-        if (output.length > MAX_OUTPUT_CHARS * 4) output = truncateMiddle(output, MAX_OUTPUT_CHARS * 2);
+        if (output.length > MAX_KEPT_CHARS * 2) output = truncateMiddle(output, MAX_KEPT_CHARS);
       };
       child.stdout.on("data", append);
       child.stderr.on("data", append);
@@ -65,7 +69,7 @@ export const runCommandTool = defineTool({
       child.on("close", (code) => {
         clearTimeout(timer);
         ctx.signal.removeEventListener("abort", onAbort);
-        const body = truncateMiddle(output.trimEnd(), MAX_OUTPUT_CHARS) || "(no output)";
+        const body = output.trimEnd() || "(no output)";
         if (timedOut) resolve(fail(`${body}\n[killed after ${timeoutMs / 1000}s timeout]`));
         // Killing reports a meaningless exit code (null, or 1 on Windows): say what really happened.
         else if (ctx.signal.aborted) resolve(fail(`${body}\n[stopped: the user interrupted the command]`));
