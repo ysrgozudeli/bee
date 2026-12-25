@@ -1,0 +1,42 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching "version" in package.json) to publish a GitHub release with the
+# installable package attached: npm install -g <the release's bee-x.y.z.tgz URL>
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the release and upload the package
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - name: Tag matches package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - name: Pack (bee-x.y.z.tgz, plus bee.tgz for the stable "latest" download URL)
+        run: |
+          npm pack
+          cp bee-*.tgz bee.tgz
+      - name: Smoke test the package
+        run: |
+          npm install -g ./bee.tgz
+          bee --version
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" bee-*.tgz bee.tgz --title "bee $GITHUB_REF_NAME" --generate-notes --verify-tag

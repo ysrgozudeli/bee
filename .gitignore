@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+.bee/traces/
+*.log
+.env
+.idea/
+.claude/worktrees/
+local_docs/

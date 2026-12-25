@@ -1,0 +1,71 @@
+import { EventEmitter } from "node:events";
+import { createInterface } from "node:readline";
+import type { Interface } from "node:readline/promises";
+import { PassThrough } from "node:stream";
+import { describe, expect, it } from "vitest";
+import type { Key } from "../src/cli/picker.js";
+import { isCtrlBackspace, SlashMenu, translateKey } from "../src/cli/slash-menu.js";
+
+const backspace = (sequence: string, meta = false): Key => ({ name: "backspace", ctrl: false, meta, sequence });
+
+describe("Ctrl+Backspace", () => {
+  it("is 0x7f on Windows and 0x08 elsewhere; plain Backspace is the other byte", () => {
+    expect(isCtrlBackspace(backspace("\x7f"), "win32")).toBe(true);
+    expect(isCtrlBackspace(backspace("\b"), "win32")).toBe(false);
+    expect(isCtrlBackspace(backspace("\b"), "linux")).toBe(true);
+    expect(isCtrlBackspace(backspace("\x7f"), "darwin")).toBe(false);
+  });
+
+  it("leaves Alt+Backspace alone (readline already deletes a word for it)", () => {
+    expect(isCtrlBackspace(backspace("\x1b\b", true), "win32")).toBe(false);
+  });
+
+  it("reaches readline as Ctrl+W (delete the word before the cursor)", () => {
+    const input = new EventEmitter();
+    const received: Array<Key | undefined> = [];
+    input.on("keypress", (_s: string | undefined, key: Key | undefined) => received.push(key));
+    const rl = Object.assign(new EventEmitter(), { line: "fix the typo", write: () => {} });
+    new SlashMenu(rl as unknown as Interface, input, { write: () => true } as never, () => 80);
+
+    const ctrlByte = process.platform === "win32" ? "\x7f" : "\b";
+    const plainByte = process.platform === "win32" ? "\b" : "\x7f";
+    input.emit("keypress", ctrlByte, backspace(ctrlByte));
+    input.emit("keypress", plainByte, backspace(plainByte));
+
+    expect(received[0]).toMatchObject({ name: "w", ctrl: true });
+    expect(received[1]).toMatchObject({ name: "backspace", ctrl: false });
+  });
+});
+
+describe("Ctrl+Z", () => {
+  const ctrlZ = (): Key => ({ name: "z", ctrl: true, shift: false, meta: false, sequence: "\x1a" });
+  const ctrl6: Key = { name: "6", ctrl: true, shift: false, meta: false, sequence: "\x1e" };
+
+  it("becomes readline's undo (Ctrl+-) on Windows", () => {
+    expect(translateKey(ctrlZ(), "win32")).toMatchObject({ sequence: "\x1f" });
+  });
+
+  it("keeps its usual meaning (suspend) on Unix", () => {
+    expect(translateKey(ctrlZ(), "linux")).toBeUndefined();
+    expect(translateKey(ctrlZ(), "darwin")).toBeUndefined();
+  });
+
+  it("undo and redo a word deletion in a real readline", () => {
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 80, isTTY: true });
+    output.resume();
+    const rl = createInterface({ input, output, terminal: true });
+    const press = (key: Key) => {
+      const t = translateKey(key, "win32") ?? key;
+      input.emit("keypress", t.sequence, t);
+    };
+    for (const ch of "hello world") press({ name: ch, sequence: ch });
+    press(backspace("\x7f")); // ctrl+backspace on Windows
+    expect(rl.line).toBe("hello ");
+    press(ctrlZ());
+    expect(rl.line).toBe("hello world");
+    press(ctrl6); // redo
+    expect(rl.line).toBe("hello ");
+    rl.close();
+  });
+});
