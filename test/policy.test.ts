@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  nextMode,
   PermissionPolicy,
   type Answer,
   type PermissionMode,
@@ -78,5 +79,50 @@ describe("interrupting a permission question", () => {
     ctl.abort();
     expect((await policy("ask", p).check(net, { url: "https://a.test/" }, ctl.signal)).allowed).toBe(false);
     expect(p.asked).toBe(0);
+  });
+});
+
+const edit = defineTool({
+  name: "write_file",
+  description: "",
+  kind: "write",
+  schema: z.object({ path: z.string() }),
+  execute: async () => ok(""),
+});
+
+describe("switching the permission mode mid-session", () => {
+  it("applies from the next tool call and keeps earlier 'always' grants", async () => {
+    const p = new ScriptedPrompter(["always"]);
+    const pol = policy("ask", p);
+    expect((await pol.check(net, { url: "https://a.test/" })).allowed).toBe(true);
+
+    pol.setMode("read-only");
+    expect(pol.mode).toBe("read-only");
+    expect(await pol.check(edit, { path: "a" })).toEqual({ allowed: false, reason: "session is read-only" });
+    expect((await pol.check(net, { url: "https://a.test/2" })).reason).toBe("allowed earlier this session");
+
+    pol.setMode("accept-edits");
+    expect((await pol.check(edit, { path: "a" })).reason).toBe("accept-edits mode");
+    pol.setMode("auto");
+    expect((await pol.check(net, { url: "https://b.test/" })).reason).toBe("auto mode");
+    expect(p.asked).toBe(1);
+  });
+
+  it("does not change the config object it was given", () => {
+    const config = { mode: "ask" as const, allowedCommands: [], deniedCommands: [] };
+    new PermissionPolicy(config).setMode("auto");
+    expect(config.mode).toBe("ask");
+  });
+
+  it("Shift+Tab cycles ask → accept-edits → read-only, with auto only when allowed", () => {
+    const walk = (includeAuto: boolean) => {
+      const seen: PermissionMode[] = [];
+      let m: PermissionMode = "ask";
+      for (let i = 0; i < 4; i++) seen.push((m = nextMode(m, includeAuto)));
+      return seen;
+    };
+    expect(walk(false)).toEqual(["accept-edits", "read-only", "ask", "accept-edits"]);
+    expect(walk(true)).toEqual(["accept-edits", "read-only", "auto", "ask"]);
+    expect(nextMode("auto", false)).toBe("ask");
   });
 });

@@ -43,7 +43,8 @@ describe("slash commands", () => {
 
   it("completes with tab: unique match fully, otherwise the common prefix, never a list", () => {
     expect(completeCommand("/his")).toEqual([["/history "], "/his"]);
-    expect(completeCommand("/mo")).toEqual([["/model"], "/mo"]);
+    expect(completeCommand("/mo")).toEqual([["/mode"], "/mo"]); // /mode, /model, /models
+    expect(completeCommand("/mode")).toEqual([[], "/mode"]);
     expect(completeCommand("/rese")).toEqual([["/reset "], "/rese"]);
     expect(completeCommand("/re")).toEqual([["/res"], "/re"]); // "/reset" and "/resume" share "/res"
     expect(completeCommand("/r")).toEqual([[], "/r"]); // "/reset" and "/route" share only "/r"

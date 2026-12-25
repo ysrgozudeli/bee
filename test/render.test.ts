@@ -5,6 +5,8 @@ import {
   contextView,
   createRenderer,
   HONEYCOMB,
+  modeNotice,
+  prompt,
   promptHeader,
   resetNotice,
   rule,
@@ -134,6 +136,13 @@ describe("context reset chrome", () => {
     expect(strip(promptHeader("auto", "/srv/app", 12_300))).toBe("╭─ bee@auto /srv/app · ctx 12.3k");
     expect(strip(promptHeader("auto", "/srv/app", 0, "qwen"))).toBe("╭─ bee@auto→qwen /srv/app");
     expect(strip(promptHeader("qwen", "/srv/app", 0))).toBe("╭─ bee@qwen /srv/app");
+  });
+
+  it("shows a permission mode other than ask in the prompt line", () => {
+    expect(strip(prompt())).toBe("╰─❯ ");
+    expect(strip(prompt("ask"))).toBe("╰─❯ ");
+    expect(strip(prompt("read-only"))).toBe("╰─ read-only ❯ ");
+    expect(strip(modeNotice("accept-edits"))).toMatch(/^mode: accept-edits {2}edit files freely/);
   });
 
   it("reports what a reset dropped", () => {

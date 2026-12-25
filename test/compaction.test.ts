@@ -297,6 +297,106 @@ describe("SummaryCompaction", () => {
     expect(sent[2]!.content).toContain("[clipped: 20000 chars in all]");
   });
 
+  /** A task, then `n` file reads of `chars` each: a tool-heavy turn like the ones on a 16k local model. */
+  const reads = (n: number, chars: number): Message[] => [
+    user("fix the failing test"),
+    ...Array.from({ length: n }, (_, i) => [
+      call(`r${i}`, "read_file", { path: `src/f${i}.ts` }),
+      result(`r${i}`, "read_file", `${i}`.padEnd(chars, "x")),
+    ]).flat(),
+  ];
+
+  it("never drops recent messages that the summary does not cover", async () => {
+    // The 16k-model case: ~770 tokens of tool definitions count against a small target too.
+    const msgs = reads(10, 2500);
+    const tools = [{ name: "t", description: "d".repeat(2700), parameters: {} }];
+    const summarised: Message[][] = [];
+    const r = await new SummaryCompaction().compact(
+      input(msgs, {
+        tools,
+        targetTokens: 2600,
+        ceilingTokens: 6000,
+        windowTokens: 12_000,
+        keepRecentTokens: 15_000,
+        summarize: async (m) => {
+          summarised.push(m);
+          return SUMMARY;
+        },
+      }),
+    );
+    expect(r.strategy).not.toContain("drop-oldest");
+    expect(r.warnings).toEqual([]);
+    expect(r.afterTokens).toBeLessThanOrEqual(6000);
+    // Every original message went into the summary or is still there.
+    const keptIds = new Set(
+      r.messages.flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])),
+    );
+    const coveredIds = new Set(
+      summarised.flat().flatMap((m) => (m.role === "tool" ? [m.toolCallId] : [])),
+    );
+    for (let i = 0; i < 10; i++) expect(keptIds.has(`r${i}`) || coveredIds.has(`r${i}`)).toBe(true);
+  });
+
+  it("keeps less verbatim when the summary itself is long, instead of overshooting the target", async () => {
+    const msgs = longConversation(10, 2000);
+    const r = await new SummaryCompaction().compact(
+      input(msgs, {
+        targetTokens: 2500,
+        windowTokens: 20_000,
+        keepRecentTokens: 15_000,
+        summarize: async () => SUMMARY,
+      }),
+    );
+    expect(r.strategy).toBe("clear-tool-output + summary");
+    expect(r.afterTokens).toBeLessThanOrEqual(2500);
+    expect(r.messages.length - 1).toBeGreaterThan(0); // something recent is still verbatim
+  });
+
+  it("folds more into the summary when the result is still over the ceiling", async () => {
+    const msgs = longConversation(12, 2000);
+    const instructions: string[] = [];
+    const long = `${SUMMARY}\n- ${"detail ".repeat(1300)}`; // ~2.6k tokens: more than the 1.5k planned for
+    const r = await new SummaryCompaction().compact(
+      input(msgs, {
+        targetTokens: 3000,
+        ceilingTokens: 3500,
+        windowTokens: 20_000,
+        keepRecentTokens: 15_000,
+        summarize: async (_m, instruction) => {
+          instructions.push(instruction);
+          return instructions.length === 1 ? long : SUMMARY;
+        },
+      }),
+    );
+    expect(instructions).toHaveLength(2);
+    expect(instructions[1]).toMatch(/^Update the existing summary/);
+    expect(r.strategy).toBe("clear-tool-output + summary + summary");
+    expect(r.messages.filter(isSummaryMessage)).toHaveLength(1);
+    expect(r.afterTokens).toBeLessThanOrEqual(3500);
+  });
+
+  it("drops only as a last resort after summarising, down to the ceiling, and says what was lost", async () => {
+    const msgs = longConversation(12, 2000);
+    const long = `${SUMMARY}\n- ${"detail ".repeat(1300)}`;
+    let calls = 0;
+    const r = await new SummaryCompaction().compact(
+      input(msgs, {
+        targetTokens: 3000,
+        ceilingTokens: 3500,
+        windowTokens: 20_000,
+        keepRecentTokens: 15_000,
+        summarize: async () => {
+          if (++calls === 1) return long;
+          throw new Error("server went away");
+        },
+      }),
+    );
+    expect(r.summarized).toBe(true);
+    expect(r.strategy).toMatch(/^clear-tool-output \+ summary \+ drop-oldest\(\d+\)$/);
+    expect(r.afterTokens).toBeLessThanOrEqual(3500);
+    expect(r.warnings[0]).toMatch(/dropped \d+ recent messages that the summary does not cover/);
+  });
+
   it("keeps the user's words within the budget, newest first", () => {
     const summarised = Array.from({ length: 30 }, (_, i) => [
       user(`request ${i} `.padEnd(400, "x")),
@@ -387,6 +487,23 @@ describe("Agent with summarising compaction", () => {
     const next = p.requests.at(-1)!;
     expect(isSummaryMessage(next.messages[1]!)).toBe(true);
     expect(next.messages.at(-1)!.content).toMatch(/^prompt \d+$/); // the new prompt is kept verbatim
+  });
+
+  it("passes a ceiling between the target and the trigger, leaving room for one tool result", async () => {
+    const seen: CompactionInput[] = [];
+    const { agent } = agentWith(new FakeProvider("fake", answers(12)));
+    (agent as unknown as { compaction: { compact(i: CompactionInput): Promise<unknown> } }).compaction = {
+      async compact(i: CompactionInput) {
+        seen.push(i);
+        return { messages: i.messages, beforeTokens: 0, afterTokens: 0, strategy: "none", summarized: false, warnings: [] };
+      },
+    };
+    for (let i = 0; i < 12 && seen.length === 0; i++) await agent.run(`prompt ${i}`);
+    const c = seen[0]!;
+    // Window 12k, output 500 (request tokens): target 0.45 × 12000 − 500 = 4900, trigger 0.75 × 12000 − 500 =
+    // 8500, one tool result at most 15% of 11.5k tokens = 6037 chars ≈ 1725 tokens. Both values are passed
+    // net of the same system prompt, so their difference is exact.
+    expect(c.ceilingTokens! - c.targetTokens).toBe(8500 - 1725 - 4900);
   });
 
   it("a second compaction updates the summary instead of summarising it", async () => {

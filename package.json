@@ -1,6 +1,6 @@
 {
   "name": "bee",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "A small, extensible coding agent with multi-criteria model routing (local-first).",
   "type": "module",
   "license": "MIT",

@@ -46,6 +46,11 @@ export function isCtrlBackspace(key: Key | undefined, platform: NodeJS.Platform 
 export class SlashMenu {
   /** Only true while the REPL is waiting for a prompt (not during a turn or a permission question). */
   active = false;
+  /**
+   * Shift+Tab at the prompt (cycles the permission mode). The key never reaches readline. Afterwards the
+   * menu draws itself again, since redrawing the prompt line clears the rows below it.
+   */
+  onShiftTab: (() => void) | undefined;
   private drawn = 0;
   private hidden = false;
   /** Highlighted entry; the top one by default, so Enter runs the best match. */
@@ -94,6 +99,14 @@ export class SlashMenu {
 
   private onKey(s: string | undefined, key: Parameters<KeyListener>[1]): void {
     if (this.captured) return this.captured(s, key);
+    if (key?.name === "tab" && key.shift) {
+      if (this.active && this.onShiftTab) {
+        this.onShiftTab();
+        this.drawn = 0;
+        this.redraw();
+      }
+      return; // readline would treat it as Tab (completion)
+    }
     if (this.open && this.handleMenuKey(s, key)) return;
     const submitting = key?.name === "return" || key?.name === "enter";
     const translated = translateKey(key);

@@ -11,6 +11,25 @@ import type { Tool } from "../tools/types.js";
  */
 export type PermissionMode = "ask" | "accept-edits" | "auto" | "read-only";
 
+/** Every mode with a one-line description, in the order the `/mode` picker lists them. */
+export const PERMISSION_MODES: readonly { mode: PermissionMode; description: string }[] = [
+  { mode: "ask", description: "ask before edits, commands and web access" },
+  { mode: "accept-edits", description: "edit files freely; commands and web access still ask" },
+  { mode: "read-only", description: "refuse edits and commands (plan / explore)" },
+  { mode: "auto", description: "run everything (deny-list still applies); for a sandbox" },
+];
+
+/**
+ * The mode Shift+Tab switches to: ask → accept-edits → read-only → ask, like Claude Code's
+ * default → acceptEdits → plan. Auto joins the cycle (after read-only) only when the session was allowed
+ * it at start (`--mode auto`, `-y`, or the config default), so one stray key never turns approvals off.
+ */
+export function nextMode(mode: PermissionMode, includeAuto: boolean): PermissionMode {
+  const cycle: PermissionMode[] = ["ask", "accept-edits", "read-only", ...(includeAuto ? ["auto" as const] : [])];
+  const i = cycle.indexOf(mode);
+  return cycle[(i + 1) % cycle.length]!;
+}
+
 export type Answer = "yes" | "no" | "always";
 
 export interface Prompter {
@@ -37,15 +56,26 @@ export class PermissionPolicy {
   private readonly sessionGrants = new Set<string>();
   private readonly denied: RegExp[];
 
+  private readonly config: PermissionConfig;
+
   constructor(
-    private readonly config: PermissionConfig,
+    config: PermissionConfig,
     private readonly prompter?: Prompter,
   ) {
+    this.config = { ...config };
     this.denied = config.deniedCommands.map((p) => new RegExp(p, "i"));
   }
 
   get mode(): PermissionMode {
     return this.config.mode;
+  }
+
+  /**
+   * Switch the mode mid-session (`/mode`, Shift+Tab). It applies from the next tool call; "always" answers
+   * given earlier stay granted. Not part of the system prompt or tool list, so prompt caches stay valid.
+   */
+  setMode(mode: PermissionMode): void {
+    this.config.mode = mode;
   }
 
   async check(tool: Tool<unknown>, args: unknown, signal?: AbortSignal): Promise<Decision> {

@@ -43,6 +43,8 @@ export interface Session {
   /** Providers whose base URL references an unset environment variable. */
   unconfiguredProviders: string[];
   tools: ToolRegistry;
+  /** Decides which tool calls may run; its mode can change mid-session (`/mode`, Shift+Tab). */
+  permissions: PermissionPolicy;
   /** The multi-criteria router behind `--model auto`. */
   routing: RoutingSelector;
   tracer?: JsonlTracer;
@@ -192,6 +194,7 @@ export async function createSession(opts: SessionOptions): Promise<Session> {
     providers,
     unconfiguredProviders,
     tools,
+    permissions,
     routing,
     ...(tracer ? { tracer } : {}),
     warnings,

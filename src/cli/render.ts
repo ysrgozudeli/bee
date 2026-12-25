@@ -2,6 +2,7 @@ import os from "node:os";
 import pc from "picocolors";
 import type { AgentEvent } from "../agent/events.js";
 import type { ModelSelection } from "../agent/model-selector.js";
+import { PERMISSION_MODES, type PermissionMode } from "../permissions/policy.js";
 import { cacheHitRate, totalInputTokens, type Usage } from "../llm/types.js";
 import type { RoutingDecision } from "../routing/types.js";
 import { isSummaryMessage } from "../agent/context.js";
@@ -240,8 +241,24 @@ export function transcriptReplay(entries: readonly TranscriptEntry[], maxExchang
   return out.join("\n");
 }
 
-/** Second line of the prompt. A function, so it picks up the accent chosen in config. */
-export const prompt = (): string => muted("╰─") + pc.bold("❯ ");
+/**
+ * Second line of the prompt. A function, so it picks up the accent chosen in config. A permission mode
+ * other than the default "ask" is shown in it, so it is in view while typing and changes in place on
+ * Shift+Tab: `╰─ read-only ❯ `.
+ */
+export const prompt = (mode: PermissionMode = "ask"): string =>
+  muted("╰─") + (mode === "ask" ? "" : ` ${MODE_COLOR[mode](mode)} `) + pc.bold("❯ ");
+const MODE_COLOR: Record<Exclude<PermissionMode, "ask">, (s: string) => string> = {
+  "accept-edits": pc.magenta,
+  "read-only": pc.cyan,
+  auto: pc.yellow,
+};
+
+/** The line printed after a mode switch. */
+export function modeNotice(mode: PermissionMode): string {
+  const d = PERMISSION_MODES.find((m) => m.mode === mode)?.description ?? "";
+  return `mode: ${pc.bold(mode)}  ${muted(d)}`;
+}
 export const CONTINUATION = muted("  ┆ ");
 
 /** A dim horizontal rule with an optional caption, filling the terminal width. */

@@ -110,9 +110,13 @@ cheapest step first:
    instruction, so it is read from the prompt cache. The summary message holds the model's structured
    summary (Objective, Requirements, Decisions, Work State, Next Move, Relevant Files, Important Context)
    plus parts built by code: files read and modified, and the user's own messages, newest first. A later
-   compaction updates that summary instead of summarising it again;
-3. drop the oldest exchanges, if it is still too big or no usable summary came back (one retry for an
-   off-template reply; a `warning` event says what happened). `DefaultCompaction` is steps 1 and 3 alone.
+   compaction updates that summary instead of summarising it again. The verbatim part is sized so that it
+   fits within the target next to the tool definitions and the summary; if the result is still too big, a
+   second pass folds more of it into the summary;
+3. drop the oldest exchanges, if no usable summary came back (one retry for an off-template reply), or as
+   a last resort after summarising. Dropped messages after a summary are ones it does not cover, so then
+   the history may stay above the target, up to the trigger minus room for one tool result, before
+   anything is dropped. A `warning` event says what was lost. `DefaultCompaction` is steps 1 and 3 alone.
 
 `/compact [focus]` runs the same steps now, regardless of the thresholds, and always summarises.
 

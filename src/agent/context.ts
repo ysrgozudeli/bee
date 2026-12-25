@@ -8,6 +8,12 @@ export interface CompactionInput {
   /** Shrink history + tool definitions to at most this many (estimated) tokens. */
   targetTokens: number;
   /**
+   * After a summary, the history may stay above `targetTokens` up to this size rather than lose recent
+   * messages the summary does not cover (the agent passes its trigger minus room for one tool result).
+   * Defaults to `targetTokens`.
+   */
+  ceilingTokens?: number;
+  /**
    * The most history + tool definitions a summary request may carry (the window minus the system prompt and
    * the reserved output). Without it the request is not size-checked.
    */
@@ -54,6 +60,9 @@ const KEEP_RECENT_WINDOW_SHARE = 0.25;
 const USER_MESSAGES_WINDOW_SHARE = 0.1;
 /** One user message is cut to this many characters in `<user-messages>`. */
 const USER_MESSAGE_MAX_CHARS = 4000;
+/** Room planned for the model-written part of a summary when choosing how much to keep verbatim. */
+const SUMMARY_ALLOWANCE_TOKENS = 1500;
+const SUMMARY_ALLOWANCE_WINDOW_SHARE = 0.1;
 
 export const SUMMARY_HEADER = "[bee: summary of the earlier conversation]";
 
@@ -340,7 +349,8 @@ const clipToolOutputs = (messages: readonly Message[], max: number): Message[] =
  *  1. clear old tool outputs (one-line gist each);
  *  2. have the model summarise the old part and keep the recent part verbatim — the summary request reuses
  *     the previous request's prefix, so it is read from the prompt cache;
- *  3. drop the oldest messages, if it is still too big or no summary could be made.
+ *  3. drop the oldest messages, if no summary could be made, or (down to `ceilingTokens` only) if it is still
+ *     too big after summarising twice.
  * See docs/ARCHITECTURE.md, "Context management".
  */
 export class SummaryCompaction implements CompactionStrategy {
@@ -367,12 +377,13 @@ export class SummaryCompaction implements CompactionStrategy {
     if (!input.force && estimateConversationTokens(cleared, tools) <= targetTokens)
       return done(cleared, false);
 
-    // 2. summarise the old part
+    // 2. summarise the old part, keeping only as much verbatim as fits next to the summary
+    const ceiling = Math.max(targetTokens, input.ceilingTokens ?? targetTokens);
     let result: readonly Message[] = cleared;
     let summarized = false;
     let failure: string | undefined;
     if (input.summarize) {
-      const attempt = await this.summarise(input, cleared);
+      const attempt = await this.summarise(input, original, cleared, this.keepFor(input, original));
       if (attempt.messages) {
         result = attempt.messages;
         summarized = true;
@@ -381,8 +392,21 @@ export class SummaryCompaction implements CompactionStrategy {
       failure = attempt.failure;
     }
 
-    // 3. drop the oldest messages
-    const drop = dropOldest([...result], tools, targetTokens);
+    // 2b. Still too big (a long summary, a big in-flight exchange): fold more of the verbatim part into the
+    // summary. Recent messages are never dropped while they can still be summarised.
+    if (summarized && estimateConversationTokens(result, tools) > ceiling) {
+      const fixed = estimateConversationTokens([], tools);
+      const keep = Math.max(0, targetTokens - fixed - estimateMessageTokens(result[0]!));
+      const again = await this.summarise(input, result, clearOldToolOutputs(result), keep);
+      if (again.messages) {
+        result = again.messages;
+        steps.push("summary");
+      }
+    }
+
+    // 3. drop messages: the last resort. After a summary only down to the ceiling, since what goes now is
+    // not in the summary.
+    const drop = dropOldest([...result], tools, summarized ? ceiling : targetTokens);
     if (drop) {
       result = drop.messages;
       steps.push(`drop-oldest(${drop.dropped})`);
@@ -391,18 +415,55 @@ export class SummaryCompaction implements CompactionStrategy {
       warnings.push(
         `no summary: ${failure}` + (drop ? `; dropped ${drop.dropped} old messages instead` : ""),
       );
+    else if (summarized && drop)
+      warnings.push(
+        `the conversation did not fit even after summarising; dropped ${drop.dropped} recent messages that the summary does not cover`,
+      );
     return done(result, summarized);
   }
 
-  /** Step 2. Returns the new history, or why there is none (no failure when there was nothing to do). */
+  /**
+   * How many tokens of recent messages to keep verbatim: at most `keepRecentTokens` (and 25% of the window),
+   * and no more than fits within the target next to the tool definitions and the summary message (its
+   * code-built part measured exactly, plus room for the model's text). Otherwise the result overshoots the
+   * target, and the only way back would be dropping recent messages that the summary does not cover.
+   */
+  private keepFor(input: CompactionInput, original: readonly Message[]): number {
+    const window = input.windowTokens ?? 0;
+    const cap = input.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS;
+    let keep = window > 0 ? Math.min(cap, Math.floor(window * KEEP_RECENT_WINDOW_SHARE)) : cap;
+    const allowance =
+      window > 0
+        ? Math.min(SUMMARY_ALLOWANCE_TOKENS, Math.floor(window * SUMMARY_ALLOWANCE_WINDOW_SHARE))
+        : SUMMARY_ALLOWANCE_TOKENS;
+    const fixed = estimateConversationTokens([], input.tools);
+    // Twice: a smaller verbatim part moves more user messages into the summary, which grows it a little.
+    for (let i = 0; i < 2; i++) {
+      const cut = findCutPoint(original, keep);
+      const frame = buildSummaryMessage({
+        summary: "",
+        summarised: original.slice(0, cut),
+        userBudgetTokens: userBudget(window),
+      });
+      const room = Math.max(0, input.targetTokens - fixed - estimateMessageTokens(frame) - allowance);
+      if (keep <= room) break;
+      keep = room;
+    }
+    return keep;
+  }
+
+  /**
+   * Step 2: summarise `original` before the cut that keeps about `keep` tokens verbatim (taken from
+   * `cleared`, the same history with old tool outputs cleared). Returns the new history, or why there is
+   * none (no failure when there was nothing to do).
+   */
   private async summarise(
     input: CompactionInput,
+    original: readonly Message[],
     cleared: readonly Message[],
+    keep: number,
   ): Promise<{ messages?: Message[]; failure?: string }> {
-    const original = input.messages;
     const window = input.windowTokens ?? 0;
-    const keepCap = input.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS;
-    const keep = window > 0 ? Math.min(keepCap, Math.floor(window * KEEP_RECENT_WINDOW_SHARE)) : keepCap;
     let cut = findCutPoint(original, keep);
     if (input.force && cut === 0) {
       // /compact on a short conversation: summarise everything before the latest prompt.
@@ -449,13 +510,17 @@ export class SummaryCompaction implements CompactionStrategy {
     const message = buildSummaryMessage({
       summary,
       summarised: old,
-      userBudgetTokens: Math.max(500, Math.floor((window || 20_000) * USER_MESSAGES_WINDOW_SHARE)),
+      userBudgetTokens: userBudget(window),
     });
     return { messages: [message, ...cleared.slice(cut)] };
   }
 }
 
 const unique = (xs: string[]) => [...new Set(xs)];
+
+/** Token budget for the user's own words in a summary message. */
+const userBudget = (window: number) =>
+  Math.max(500, Math.floor((window || 20_000) * USER_MESSAGES_WINDOW_SHARE));
 
 const sameMessages = (a: readonly Message[], b: readonly Message[]) =>
   a === b || (a.length === b.length && a.every((m, i) => m === b[i]));

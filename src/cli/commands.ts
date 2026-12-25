@@ -54,6 +54,12 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   },
   { name: "/budget", args: "<low|medium|high>", description: "auto routing: cost budget", group: "model" },
   { name: "/latency", args: "<fast|normal>", description: "auto routing: latency", group: "model" },
+  {
+    name: "/mode",
+    args: "[ask|accept-edits|read-only|auto]",
+    description: "permission mode: pick one (↑↓), or switch by name (shift+tab cycles)",
+    group: "session",
+  },
   { name: "/cost", description: "session tokens and spend", group: "session" },
   {
     name: "/context",
@@ -148,6 +154,7 @@ export const KEYS: readonly [string, string][] = [
   ["↑ / ↓", "previous / next prompt (saved per folder)"],
   ["/ then ↑ / ↓", "pick a command in the menu; enter runs it, tab fills it in, esc hides"],
   ["tab", "complete a /command"],
+  ["shift+tab", "cycle the permission mode: ask → accept-edits → read-only (→ auto if started in it)"],
   ["ctrl+a / ctrl+e", "start / end of line"],
   ["ctrl+← / ctrl+→", "back / forward one word (also alt+b / alt+f)"],
   ["ctrl+w / ctrl+backspace", "delete the word before the cursor (also alt+backspace)"],

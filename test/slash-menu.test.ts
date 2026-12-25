@@ -69,3 +69,32 @@ describe("Ctrl+Z", () => {
     rl.close();
   });
 });
+
+describe("Shift+Tab", () => {
+  const shiftTab: Key = { name: "tab", shift: true, ctrl: false, meta: false, sequence: "[Z" };
+  const setup = () => {
+    const input = new EventEmitter();
+    const received: Array<Key | undefined> = [];
+    input.on("keypress", (_s: string | undefined, key: Key | undefined) => received.push(key));
+    const rl = Object.assign(new EventEmitter(), { line: "", write: () => {}, getCursorPos: () => ({ cols: 0 }) });
+    const menu = new SlashMenu(rl as unknown as Interface, input, { write: () => true } as never, () => 80);
+    let calls = 0;
+    menu.onShiftTab = () => calls++;
+    return { input, received, menu, calls: () => calls };
+  };
+
+  it("runs the handler at the prompt and never reaches readline", () => {
+    const t = setup();
+    t.menu.active = true;
+    t.input.emit("keypress", shiftTab.sequence, shiftTab);
+    expect(t.calls()).toBe(1);
+    expect(t.received).toEqual([]);
+  });
+
+  it("does nothing while a turn runs (the menu is inactive)", () => {
+    const t = setup();
+    t.input.emit("keypress", shiftTab.sequence, shiftTab);
+    expect(t.calls()).toBe(0);
+    expect(t.received).toEqual([]);
+  });
+});

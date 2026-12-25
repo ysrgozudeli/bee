@@ -10,7 +10,7 @@ import { AUTO } from "../agent/model-selector.js";
 import { instructionFiles } from "../agent/system-prompt.js";
 import { saveUserModel, userConfigDir } from "../config/load.js";
 import { importFromPi } from "../config/pi-import.js";
-import type { PermissionMode } from "../permissions/policy.js";
+import { nextMode, PERMISSION_MODES, type PermissionMode } from "../permissions/policy.js";
 import { blendedCost } from "../routing/router.js";
 import {
   BUDGETS,
@@ -34,6 +34,7 @@ import {
   contextView,
   createRenderer,
   printSelection,
+  modeNotice,
   prompt,
   sessionChoice,
   transcriptReplay,
@@ -89,7 +90,9 @@ const withCommon = (cmd: Command) =>
     .option("--cloud", "auto routing: shortcut for --privacy cloud-allowed")
     .addOption(new Option("--budget <level>", "auto routing: cost budget").choices(BUDGETS))
     .addOption(
-      new Option("--mode <mode>", "permission mode").choices(["ask", "accept-edits", "auto", "read-only"]),
+      new Option("--mode <mode>", "permission mode (change it later with /mode or shift+tab)").choices(
+        PERMISSION_MODES.map((m) => m.mode),
+      ),
     )
     .option("-y, --yes", "shortcut for --mode auto (no approval prompts; deny-list still applies)")
     .option("-v, --verbose", "show routing tables, reasoning and tool output summaries");
@@ -294,6 +297,10 @@ async function chat(promptWords: string[], f: ChatFlags): Promise<void> {
   const run = (line: string) =>
     slashCommand(line, session, state, history, store, choose, screen.width, interruptible);
   if (resumeAtStart) await run("/resume");
+  // Shift+Tab cycles the permission mode at the prompt; auto is in the cycle only if the session began in it.
+  const autoInCycle = session.permissions.mode === "auto";
+  const promptText = () => prompt(session.permissions.mode);
+  const cycleMode = () => session.permissions.setMode(nextMode(session.permissions.mode, autoInCycle));
   for (;;) {
     let line: string;
     try {
@@ -306,7 +313,7 @@ async function chat(promptWords: string[], f: ChatFlags): Promise<void> {
             session.agent.lastModel,
           ),
       );
-      line = await readPrompt(rl, menu);
+      line = await readPrompt(rl, menu, promptText, cycleMode);
     } catch {
       break; // readline closed (Ctrl+D)
     }
@@ -322,12 +329,32 @@ async function chat(promptWords: string[], f: ChatFlags): Promise<void> {
   await shutdown(0);
 }
 
-/** Reads one prompt; a trailing backslash continues on the next line. */
-async function readPrompt(rl: Interface, menu?: SlashMenu): Promise<string> {
+/**
+ * Reads one prompt; a trailing backslash continues on the next line. Shift+Tab runs `onShiftTab` and, on
+ * the first line, redraws the prompt in place (it shows the permission mode) without touching the input.
+ */
+async function readPrompt(
+  rl: Interface,
+  menu?: SlashMenu,
+  promptText: () => string = () => prompt(),
+  onShiftTab?: () => void,
+): Promise<string> {
   const lines: string[] = [];
-  if (menu) menu.active = true;
+  let continuing = false;
+  if (menu) {
+    menu.active = true;
+    menu.onShiftTab = onShiftTab
+      ? () => {
+          onShiftTab();
+          if (continuing) return;
+          rl.setPrompt(promptText());
+          rl.prompt(true);
+        }
+      : undefined;
+  }
   try {
-    let next = await rl.question(prompt());
+    let next = await rl.question(promptText());
+    continuing = true;
     while (next.endsWith("\\")) {
       lines.push(next.slice(0, -1));
       next = await rl.question(CONTINUATION);
@@ -518,6 +545,40 @@ async function slashCommand(
         return false;
       }
       switchModel(s, state, arg === "default" ? undefined : arg);
+      return false;
+    }
+    case "/mode": {
+      const current = s.permissions.mode;
+      let mode = arg;
+      if (!mode) {
+        if (!choose) {
+          for (const m of PERMISSION_MODES)
+            console.log(`  ${m.mode === current ? pc.bold("●") : muted("○")} ${m.mode}  ${muted(m.description)}`);
+          console.log(muted("  /mode <name> switches · shift+tab cycles"));
+          return false;
+        }
+        const picked = await choose(
+          "Permission mode",
+          PERMISSION_MODES.map((m) => ({
+            value: m.mode,
+            label: m.mode,
+            detail: m.description,
+            current: m.mode === current,
+          })),
+        );
+        if (picked === undefined) {
+          console.log(muted(`  mode unchanged: ${current}`));
+          return false;
+        }
+        mode = picked;
+      }
+      const known = PERMISSION_MODES.find((m) => m.mode === mode);
+      if (!known) {
+        console.log(pc.red(`unknown mode; choices: ${PERMISSION_MODES.map((m) => m.mode).join(", ")}`));
+        return false;
+      }
+      s.permissions.setMode(known.mode);
+      console.log(modeNotice(known.mode));
       return false;
     }
     case "/privacy":

@@ -659,7 +659,10 @@ export class Agent {
     model: ModelProfile,
     opts: { signal: AbortSignal; focus?: string; force?: boolean },
   ): Promise<CompactionResult | undefined> {
-    const { target, hard } = this.limits(model);
+    const { target, hard, trigger } = this.limits(model);
+    // Above the target but below this, a summarised history is kept rather than losing recent messages:
+    // the trigger minus room for one more full tool result, so the next call does not compact again.
+    const ceiling = Math.max(target, trigger - Math.ceil(this.toolOutputCap(model) / 3.5));
     const before = this.requestTokens(model);
     const ratio = this.tokenRatios.get(model.name) ?? 1;
     const system = this.requestParts(model).system;
@@ -671,6 +674,7 @@ export class Agent {
         messages: this.history,
         tools: textMode ? [] : this.deps.tools.specs(),
         targetTokens: Math.floor(target / ratio) - system,
+        ceilingTokens: Math.floor(ceiling / ratio) - system,
         requestBudget: Math.floor(hard / ratio) - system,
         windowTokens: model.contextWindow - model.maxOutputTokens,
         ...(this.deps.settings.keepRecentTokens !== undefined
