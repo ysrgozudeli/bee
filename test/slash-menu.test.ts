@@ -98,3 +98,42 @@ describe("Shift+Tab", () => {
     expect(t.received).toEqual([]);
   });
 });
+
+describe("history through slash commands", () => {
+  const up: Key = { name: "up", ctrl: false, meta: false, shift: false, sequence: "\x1b[A" };
+  const down: Key = { name: "down", ctrl: false, meta: false, shift: false, sequence: "\x1b[B" };
+  const setup = () => {
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 80, isTTY: true });
+    output.resume();
+    // readline's history is newest first
+    const rl = createInterface({ input, output, terminal: true, history: ["/context", "fix the typo"] });
+    const menu = new SlashMenu(rl as unknown as Interface, input, output as never, () => 80);
+    menu.active = true;
+    const press = (key: Key) => input.emit("keypress", key.sequence, key);
+    return { rl, press };
+  };
+
+  it("↑/↓ walk past a recalled slash command instead of moving inside the menu", () => {
+    const { rl, press } = setup();
+    press(up);
+    expect(rl.line).toBe("/context");
+    press(up);
+    expect(rl.line).toBe("fix the typo");
+    press(down);
+    expect(rl.line).toBe("/context");
+    press(down);
+    expect(rl.line).toBe("");
+    rl.close();
+  });
+
+  it("editing a recalled slash command opens the menu again", () => {
+    const { rl, press } = setup();
+    press(up);
+    press({ name: "backspace", ctrl: false, meta: false, shift: false, sequence: process.platform === "win32" ? "\b" : "\x7f" });
+    expect(rl.line).toBe("/contex");
+    press(up); // the menu has it now: moves the highlight, the line stays
+    expect(rl.line).toBe("/contex");
+    rl.close();
+  });
+});
