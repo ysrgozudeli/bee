@@ -289,6 +289,37 @@ describe("model selection", () => {
     expect((await agent.run("hello")).modelsUsed).toEqual(["works"]);
   });
 
+  it("a fixed model does not wait on re-probing providers that are down", async () => {
+    const down = new FakeProvider("down", []);
+    let probes = 0;
+    down.isAvailable = async () => {
+      probes++;
+      return false;
+    };
+    const up = new FakeProvider("up", [say("hi")]);
+    const models = [model("unreachable", { provider: "down" }), model("mine", { provider: "up" })];
+    const { agent, events } = setup({ providers: [down, up], models, settings: { model: "mine" } });
+    await agent.refreshAvailability();
+    expect(probes).toBe(1);
+    await agent.run("hello");
+    expect(probes).toBe(1);
+    expect(events.find((e) => e.type === "turn_start")).toMatchObject({ model: "mine" });
+  });
+
+  it("probeInBackground returns at once, and a turn waits for it to finish", async () => {
+    let release!: () => void;
+    const down = new FakeProvider("down", []);
+    down.isAvailable = () => new Promise<boolean>((r) => (release = () => r(false)));
+    const up = new FakeProvider("up", [say("hi")]);
+    const models = [model("unreachable", { provider: "down" }), model("works", { provider: "up" })];
+    const { agent } = setup({ providers: [down, up], models });
+    agent.probeInBackground(); // does not block
+    expect(agent.selectedModel()).toBe("unreachable"); // nothing known yet
+    const turn = agent.run("hello");
+    release();
+    expect((await turn).modelsUsed).toEqual(["works"]);
+  });
+
   it("prefers native tool calling, then coding skill, for the automatic default", async () => {
     const p = new FakeProvider("fake", []);
     const models = [
@@ -726,5 +757,69 @@ describe("context efficiency", () => {
     const large = await run(200_000); // the configured 20k applies
     expect(large).toBeGreaterThan(19_000);
     expect(large).toBeLessThan(20_200);
+  });
+});
+
+describe("prompt-cache breaks", () => {
+  const usage = (cacheReadTokens?: number) => ({
+    inputTokens: 100,
+    outputTokens: 10,
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+  });
+  const breaks = (events: AgentEvent[]) => events.filter((e) => e.type === "cache_break");
+
+  it("reports a server-side break when the cached tokens drop on an unchanged prefix", async () => {
+    const p = new FakeProvider("fake", [
+      { ...say("one"), usage: usage(18_000) },
+      { ...say("two"), usage: usage(0) },
+    ]);
+    const { agent, events } = setup({ providers: [p] });
+    await agent.run("first");
+    await agent.run("second");
+    expect(breaks(events)).toMatchObject([
+      { type: "cache_break", model: "m1", cause: "server", droppedTokens: 18_000 },
+    ]);
+    // Emitted inside the turn, so the renderer can put it in that turn's footer.
+    const types = events.map((e) => e.type);
+    expect(types.indexOf("cache_break")).toBeLessThan(types.lastIndexOf("turn_end"));
+  });
+
+  it("stays quiet after a compaction, a model switch, or without cache numbers", async () => {
+    const shrink: CompactionStrategy = {
+      compact: async (input) => ({
+        messages: input.messages.slice(-1),
+        beforeTokens: 0,
+        afterTokens: 0,
+        strategy: "test",
+        summarized: false,
+        warnings: [],
+      }),
+    };
+    const compacted = new FakeProvider("fake", [
+      { ...say("one"), usage: usage(18_000) },
+      { ...say("two"), usage: usage(0) },
+    ]);
+    const a = setup({ providers: [compacted], compaction: shrink });
+    await a.agent.run("first");
+    await a.agent.compact();
+    await a.agent.run("second");
+    expect(breaks(a.events)).toEqual([]);
+
+    const switched = new FakeProvider("fake", [
+      { ...say("one"), usage: usage(18_000) },
+      { ...say("two"), usage: usage(0) },
+    ]);
+    const b = setup({ providers: [switched], models: [model("m1"), model("m2")] });
+    b.agent.setModel("m1");
+    await b.agent.run("first");
+    b.agent.setModel("m2");
+    await b.agent.run("second");
+    expect(breaks(b.events)).toEqual([]);
+
+    const plain = new FakeProvider("fake", [say("one"), say("two")]);
+    const c = setup({ providers: [plain] });
+    await c.agent.run("first");
+    await c.agent.run("second");
+    expect(breaks(c.events)).toEqual([]);
   });
 });

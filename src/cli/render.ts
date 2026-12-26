@@ -274,6 +274,51 @@ export function fmtUsage(u: Usage): string {
   return rate === undefined ? base : `${base} · cache ${Math.round(rate * 100)}%`;
 }
 
+type CacheBreakEvent = Extract<AgentEvent, { type: "cache_break" }>;
+
+const fmtIdle = (ms: number) =>
+  ms >= 3_600_000 ? `${Math.floor(ms / 3_600_000)}h` : `${Math.floor(ms / 60_000)}m`;
+
+/** Short cause: "server, 7m idle", "bee: message 7", "bee: tools", "bee: system prompt". */
+function breakCause(e: CacheBreakEvent): string {
+  switch (e.cause) {
+    case "server":
+      return e.idleMs >= 60_000 ? `server, ${fmtIdle(e.idleMs)} idle` : "server";
+    case "tools":
+      return "bee: tools";
+    case "system":
+      return "bee: system prompt";
+    case "history":
+      return `bee: message ${(e.messageIndex ?? 0) + 1}`;
+  }
+}
+
+/**
+ * The turn footer's note on prompt-cache breaks: "missed 18k (server, 7m idle)", or with several
+ * "missed 2× 31k (bee: message 7)" naming the largest. A server eviction is muted (information); a bee-side
+ * change is yellow (a bug unless it was a compaction). Empty without breaks.
+ */
+export function cacheBreakNote(breaks: readonly CacheBreakEvent[]): string {
+  if (breaks.length === 0) return "";
+  const total = breaks.reduce((n, b) => n + b.droppedTokens, 0);
+  const largest = breaks.reduce((a, b) => (b.droppedTokens > a.droppedTokens ? b : a));
+  const count = breaks.length > 1 ? `${breaks.length}× ` : "";
+  const text = `missed ${count}${fmtTokens(total)} (${breakCause(largest)})`;
+  return largest.cause === "server" ? muted(text) : pc.yellow(text);
+}
+
+/** The --verbose line under the step: "⚠ prompt cache missed: 18.2k tokens re-read (server evicted it, 7m idle)". */
+export function cacheBreakDetail(e: CacheBreakEvent): string {
+  const why =
+    e.cause === "server"
+      ? `server evicted it${e.idleMs >= 60_000 ? `, ${fmtIdle(e.idleMs)} idle` : ""}`
+      : e.cause === "history"
+        ? `bee changed message ${(e.messageIndex ?? 0) + 1}${e.role ? `, ${e.role}` : ""}`
+        : `bee changed the ${e.cause === "tools" ? "tool list" : "system prompt"}`;
+  const text = `  ⚠ prompt cache missed: ${fmtTokens(e.droppedTokens)} tokens re-read (${why})`;
+  return e.cause === "server" ? muted(text) : pc.yellow(text);
+}
+
 /**
  * The `/context` view, like Claude Code's: a stacked bar of what fills the model's context window
  * (system prompt, tool definitions, conversation), with counts and the compaction point. Pure, so tests
@@ -380,13 +425,16 @@ export function createRenderer(opts: { verbose: boolean; screen?: Screen }) {
   let turnStarted = 0;
   let model = "";
   const running = new Map<string, string>();
+  let cacheBreaks: CacheBreakEvent[] = [];
 
   return (e: AgentEvent): void => {
     switch (e.type) {
       case "turn_start":
         turnStarted = Date.now();
+        cacheBreaks = [];
         out();
-        screen.status("routing");
+        if (e.model) model = e.model;
+        screen.status(e.model ? `thinking ${muted("·")} ${e.model}` : "routing");
         break;
       case "route": {
         const sel = e.selection;
@@ -417,6 +465,10 @@ export function createRenderer(opts: { verbose: boolean; screen?: Screen }) {
         out(
           muted(`  ┊ ${e.model} · ${fmtUsage(e.usage)} · ${fmtSecs(e.durationMs)} · ${fmtCost(e.costUsd)}`),
         );
+        break;
+      case "cache_break":
+        cacheBreaks.push(e);
+        if (opts.verbose) out(cacheBreakDetail(e));
         break;
       case "reasoning":
         if (opts.verbose) out(muted(pc.italic(`  ┊ thinking: ${firstLine(e.text, 300)}`)));
@@ -476,7 +528,7 @@ export function createRenderer(opts: { verbose: boolean; screen?: Screen }) {
         const stats = [
           e.stopReason,
           `${e.iterations} step${e.iterations === 1 ? "" : "s"}`,
-          fmtUsage(e.usage),
+          fmtUsage(e.usage) + (cacheBreaks.length ? ` · ${cacheBreakNote(cacheBreaks)}` : ""),
           fmtCost(e.costUsd),
           fmtSecs(Date.now() - turnStarted),
         ].join(" · ");

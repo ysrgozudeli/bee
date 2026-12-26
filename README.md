@@ -97,6 +97,8 @@ Two classifiers are available (`routing.classifier`):
   verbatim; `/compact [focus]` does it on demand. The saved transcript keeps everything.
 - The system prompt and tool list stay identical across turns, so provider prompt caches keep working.
   Claude calls use automatic prompt caching.
+  When the cache breaks anyway, the turn footer says so (`cache 4% · missed 18k (server, 7m idle)`), and
+  `--verbose` adds a line under the step; a cause starting with `bee:` is a bug worth reporting.
 - A loop guard stops models that keep repeating the same tool call.
 - `agent.maxCostUsd` is a hard stop for each session. Every turn prints its tokens and cost, and `/cost`
   shows the session total.

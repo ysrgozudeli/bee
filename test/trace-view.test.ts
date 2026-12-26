@@ -144,3 +144,25 @@ describe("trace view", () => {
     expect(() => findTrace(path.join(dir, "missing"), "x")).toThrow(/no trace/);
   });
 });
+
+describe("cache breaks in the trace view", () => {
+  it("shows the cause of a prompt-cache miss", () => {
+    const html = renderTraceHtml([
+      { type: "turn_start", prompt: "hi" },
+      { type: "cache_break", model: "m1", droppedTokens: 18_000, cause: "server", idleMs: 420_000 },
+      {
+        type: "cache_break",
+        model: "m1",
+        droppedTokens: 9000,
+        cause: "history",
+        messageIndex: 6,
+        role: "tool",
+        idleMs: 5000,
+      },
+    ]);
+    expect(html).toContain(
+      "18000 fewer cached tokens · prefix unchanged: the server dropped it after 420.0 s",
+    );
+    expect(html).toContain("bee changed message 7 (tool)");
+  });
+});

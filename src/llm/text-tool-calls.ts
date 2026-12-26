@@ -1,6 +1,13 @@
 import type { Message, ToolCall } from "./types.js";
 
 /**
+ * Appended to the tool results when they end the conversation. The next request no longer has it, which
+ * costs only these few tail tokens of prompt cache (`cache-watch.ts` ignores it when comparing prefixes).
+ */
+export const TEXT_RESULTS_NUDGE =
+  "\n\nUse these results. Call another tool only if you need more information; otherwise answer in plain text.";
+
+/**
  * Rewrites a conversation for models that call tools through text. Such models were not trained on the
  * API's `tool` role / `tool_calls` fields, so:
  *  - assistant tool calls become the JSON text the model is asked to produce;
@@ -31,8 +38,7 @@ export function toTextToolProtocol(messages: readonly Message[]): Message[] {
   flush();
   if (out.at(-1)?.role === "user" && messages.at(-1)?.role === "tool") {
     const last = out.at(-1)!;
-    last.content +=
-      "\n\nUse these results. Call another tool only if you need more information; otherwise answer in plain text.";
+    last.content += TEXT_RESULTS_NUDGE;
   }
   return out;
 }

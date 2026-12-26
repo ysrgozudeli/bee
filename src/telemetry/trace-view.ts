@@ -254,6 +254,20 @@ export function renderTraceHtml(lines: TraceLine[], title = "bee trace"): string
           ),
         );
         break;
+      case "cache_break": {
+        const why =
+          e.cause === "server"
+            ? `prefix unchanged: the server dropped it after ${ms(e.idleMs)}`
+            : e.cause === "history"
+              ? `bee changed message ${(e.messageIndex ?? 0) + 1}${e.role ? ` (${esc(e.role)})` : ""}`
+              : `bee changed the ${e.cause === "tools" ? "tool list" : "system prompt"}`;
+        out.push(
+          row(
+            `${time(e.ts)}${badge("cache miss", e.cause === "server" ? "warn" : "error")} ${e.droppedTokens} fewer cached tokens · ${why}`,
+          ),
+        );
+        break;
+      }
       case "warning":
         out.push(row(`${time(e.ts)}${badge("warning", "warn")} ${esc(e.message)}`));
         break;

@@ -49,6 +49,11 @@ Everything else in the project supports this loop. A few rules it follows:
   model reachable, budget exceeded) ends a turn.
 - **The loop never prints.** It emits typed events (`src/agent/events.ts`). The terminal UI, the JSONL
   tracer and plugins are all listeners, so a web or IDE frontend can reuse the core unchanged.
+- **Prompt-cache breaks are explained** (`src/agent/cache-watch.ts`). Per model, the agent keeps hashes of
+  the last request's system prompt, tool list and messages. When a response reads clearly fewer cached
+  tokens than the previous one (at least 2,048 and 10%), it emits `cache_break` with the cause: bee changed
+  the tools, the system prompt or an earlier message (a bug), or nothing changed and the server dropped the
+  cache (`server`). Compactions reset the baseline, since they rewrite the history on purpose.
 - **Every loop is bounded**: by `maxIterations`, by `maxCostUsd`, and by a guard against repeating the
   identical tool call.
 

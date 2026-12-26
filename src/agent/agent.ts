@@ -20,6 +20,7 @@ import { NoEligibleModelError, type ModelProfile } from "../routing/types.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import { ToolError, type ToolResult } from "../tools/types.js";
 import type { Workspace } from "../tools/workspace.js";
+import { CacheWatch } from "./cache-watch.js";
 import { SummaryCompaction, type CompactionResult, type CompactionStrategy } from "./context.js";
 import type { AgentEvent, AgentListener, StopReason } from "./events.js";
 import { AUTO, type ModelSelection, type ModelSelector, type SelectionHints } from "./model-selector.js";
@@ -126,6 +127,8 @@ export class Agent {
   private readonly compaction: CompactionStrategy;
   private sessionCostUsd = 0;
   private lastProbe = 0;
+  /** The startup health check while it runs in the background (see `probeInBackground`). */
+  private probing: Promise<unknown> | undefined;
   private sessionUsage: Usage = emptyUsage();
   /** Files the model has read this conversation: edit_file and write_file need a fresh read. */
   private readonly files = new FileTracker();
@@ -135,6 +138,8 @@ export class Agent {
   private readonly systemPrompts = new Map<string, string>();
   /** Per model alias: real input tokens / estimated, learned from responses (see `updateRatio`). */
   private readonly tokenRatios = new Map<string, number>();
+  /** Notices when a response read far fewer cached tokens than the one before (see `cache_break`). */
+  private readonly cacheWatch = new CacheWatch();
   /** Estimated size of the model-independent system prompt, for routing before a model is picked. */
   private genericSystemTokens: number | undefined;
 
@@ -203,6 +208,7 @@ export class Agent {
     this.files.clear();
     this.systemPrompts.clear();
     this.genericSystemTokens = undefined;
+    this.cacheWatch.reset();
   }
 
   /** Replace the conversation with a saved one (resuming a session). Session totals are kept. */
@@ -212,6 +218,7 @@ export class Agent {
     this.files.clear(); // the files may have changed since: the model reads them again
     this.systemPrompts.clear();
     this.genericSystemTokens = undefined;
+    this.cacheWatch.reset();
   }
 
   /** What is selected for a turn: the override, else the session's model, else the default model. */
@@ -239,6 +246,7 @@ export class Agent {
    * waiting for a long request timeout. With `onlyUnavailable`, re-checks just the ones marked down.
    */
   async refreshAvailability(onlyUnavailable = false): Promise<Map<string, boolean>> {
+    this.lastProbe = Date.now();
     const ids = onlyUnavailable
       ? [...this.unavailableProviders.keys()]
       : [...new Set(this.deps.models.filter((m) => m.enabled).map((m) => m.provider))];
@@ -257,8 +265,22 @@ export class Agent {
     return new Map(results.map(([id, up]) => [id, up]));
   }
 
+  /**
+   * Start the health check without waiting for it, so the prompt appears at once; `plan()` and `run()`
+   * wait for it (usually long done by the time the user has typed a prompt).
+   */
+  probeInBackground(): void {
+    const probe: Promise<unknown> = this.refreshAvailability()
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.probing === probe) this.probing = undefined;
+      });
+    this.probing = probe;
+  }
+
   /** Pick the model for a prompt without running anything. Used by `bee route` and the REPL's /route. */
   async plan(prompt: string, opts: RunOptions = {}): Promise<ModelSelection> {
+    await this.probing;
     const selected = this.selectedModel(opts.model);
     if (selected !== AUTO) return this.fixedSelection(selected);
     if (!this.deps.selector) throw new Error('"auto" needs a model selector, and none is configured');
@@ -280,10 +302,12 @@ export class Agent {
     const modelsUsed: string[] = [];
     /** Last model that returned a response this turn; the next turn's router prefers it. */
     let answeredBy: string | undefined;
-    this.emit({ type: "turn_start", prompt });
+    await this.probing; // the default model and the router depend on which providers are up
+    const auto = this.selectedModel(opts.model) === AUTO;
+    this.emit({ type: "turn_start", prompt, ...(auto ? {} : { model: this.selectedModel(opts.model) }) });
     // Re-probe providers that were down, at most once a minute (a restarted Ollama comes back on its own).
-    if (this.unavailableProviders.size > 0 && Date.now() - this.lastProbe > 60_000) {
-      this.lastProbe = Date.now();
+    // Only the router uses availability; a fixed model has no fallbacks, so it must not wait on probes.
+    if (auto && this.unavailableProviders.size > 0 && Date.now() - this.lastProbe > 60_000) {
       await this.refreshAvailability(true);
     }
 
@@ -540,6 +564,11 @@ export class Agent {
       finishReason: response.finishReason,
       response,
     });
+    // A summary request is not a step of the task; it neither sets nor checks the baseline.
+    if (purpose !== "compaction") {
+      const found = this.cacheWatch.observe(model.name, request, response.usage);
+      if (found) this.emit({ type: "cache_break", model: model.name, ...found });
+    }
     return response;
   }
 
@@ -698,6 +727,7 @@ export class Agent {
     for (const message of result.warnings) this.emit({ type: "warning", message });
     if (result.messages === this.history) return result;
     this.history = [...result.messages];
+    this.cacheWatch.reset(); // the rewritten history misses the cache on every model: expected, not a break
     this.emit({
       type: "compaction",
       model: model.name,

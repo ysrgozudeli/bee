@@ -186,7 +186,10 @@ export async function createSession(opts: SessionOptions): Promise<Session> {
     agent.on(tracer.listener);
   }
 
-  await agent.refreshAvailability();
+  // With a configured model the health check runs in the background (the prompt shows at once). Without
+  // one, the default is "the first model whose provider is up", which the banner needs now.
+  if (config.model) agent.probeInBackground();
+  else await agent.refreshAvailability();
   if (!config.model)
     warnings.push(
       `no "model" in config; using "${agent.selectedModel()}". Set "model" in ~/.bee/config.json (or "auto" for routing).`,

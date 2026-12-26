@@ -1,5 +1,6 @@
 import type { ChatRequest, ChatResponse, ToolCall, Usage } from "../llm/types.js";
 import type { ToolResult } from "../tools/types.js";
+import type { CacheBreakCause } from "./cache-watch.js";
 import type { ModelSelection } from "./model-selector.js";
 
 export type StopReason = "done" | "max_iterations" | "budget" | "loop" | "aborted" | "error";
@@ -10,7 +11,8 @@ export type StopReason = "done" | "max_iterations" | "budget" | "loop" | "aborte
  * a different UI (web, IDE, Slack) on the same core.
  */
 export type AgentEvent =
-  | { type: "turn_start"; prompt: string }
+  /** `model` is set when the model is fixed (no routing step); absent with `--model auto`. */
+  | { type: "turn_start"; prompt: string; model?: string }
   /** The model for this turn was picked (fixed, or by the selector when the selection is "auto"). */
   | { type: "route"; selection: ModelSelection }
   | { type: "reroute"; from: string; to: string; reason: string }
@@ -33,6 +35,23 @@ export type AgentEvent =
       finishReason: ChatResponse["finishReason"];
       /** The full normalized response (message, tool calls, reasoning), for traces. */
       response: ChatResponse;
+    }
+  /**
+   * The response read clearly fewer prompt-cache tokens than the previous one on the same model, so the
+   * server reprocessed the prompt. `cause` says whether bee changed the cached prefix (tools, system prompt,
+   * an earlier message: a bug unless it was a compaction) or the prefix was unchanged ("server": evicted,
+   * another client took the slot, or the cache TTL ran out).
+   */
+  | {
+      type: "cache_break";
+      model: string;
+      droppedTokens: number;
+      cause: CacheBreakCause;
+      /** Cause "history": the first changed message, counted without the system prompt. */
+      messageIndex?: number;
+      role?: string;
+      /** Time since the previous response on this model. */
+      idleMs: number;
     }
   | { type: "reasoning"; text: string }
   | { type: "assistant_text"; text: string; final: boolean }
